@@ -47,7 +47,7 @@ func newDB(t *testing.T, urlStr string, opts ...dbgorm.Option) *gorm.DB {
 		Writers: []glog.WriterConfig{{Type: glog.WriterFile, Dir: t.TempDir()}},
 	}
 	opts = append([]dbgorm.Option{dbgorm.WithLogConfig(logCfg)}, opts...)
-	db, err := dbgorm.New(&dbgorm.Config{URL: urlStr}, opts...)
+	db, err := dbgorm.New(&dbgorm.Config{DSN: urlStr}, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		if sqlDB, err := db.DB(); err == nil {

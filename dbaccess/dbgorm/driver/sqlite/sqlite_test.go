@@ -21,20 +21,20 @@ func TestDialectorName(t *testing.T) {
 	assert.Equal(t, "sqlite", d.Name())
 }
 
-func TestDialectorMatchURL(t *testing.T) {
+func TestDialectorMatchDSN(t *testing.T) {
 	d := &dialector{}
-	assert.True(t, d.MatchURL("sqlite://:memory:"))
-	assert.True(t, d.MatchURL("sqlite:///path/to/db.sqlite"))
+	assert.True(t, d.MatchDSN("sqlite://:memory:"))
+	assert.True(t, d.MatchDSN("sqlite:///path/to/db.sqlite"))
 	// scheme 大小写不敏感
-	assert.True(t, d.MatchURL("SQLITE://:memory:"))
-	assert.True(t, d.MatchURL("Sqlite:///path/to/db.sqlite"))
-	assert.True(t, d.MatchURL("  sqlite://db.sqlite"))
-	assert.False(t, d.MatchURL("mysql://root:123456@127.0.0.1:3306/demo"))
-	assert.False(t, d.MatchURL("postgres://user:pwd@127.0.0.1:5432/demo"))
-	assert.False(t, d.MatchURL("sqlite:/path/to/db.sqlite"))
+	assert.True(t, d.MatchDSN("SQLITE://:memory:"))
+	assert.True(t, d.MatchDSN("Sqlite:///path/to/db.sqlite"))
+	assert.True(t, d.MatchDSN("  sqlite://db.sqlite"))
+	assert.False(t, d.MatchDSN("mysql://root:123456@127.0.0.1:3306/demo"))
+	assert.False(t, d.MatchDSN("postgres://user:pwd@127.0.0.1:5432/demo"))
+	assert.False(t, d.MatchDSN("sqlite:/path/to/db.sqlite"))
 }
 
-func TestDialectorParseURL(t *testing.T) {
+func TestDialectorParseDSN(t *testing.T) {
 	cases := []struct {
 		name string
 		url  string
@@ -53,19 +53,19 @@ func TestDialectorParseURL(t *testing.T) {
 	d := &dialector{}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := d.ParseURL(c.url)
+			got, err := d.ParseDSN(c.url)
 			assert.NoError(t, err)
 			assert.Equal(t, c.want, got)
 		})
 	}
 }
 
-// ParseURL 与 Dialector 必须对同一 URL 给出一致的语义，
+// ParseDSN 与 Dialector 必须对同一 DSN 给出一致的语义，
 // 否则日志里记录的库名和实际打开的库会对不上。
-func TestParseURLMatchesDialector(t *testing.T) {
+func TestParseDSNMatchesDialector(t *testing.T) {
 	d := &dialector{}
 	for _, url := range []string{"sqlite://", "sqlite://:memory:", "SQLITE://:memory:"} {
-		got, err := d.ParseURL(url)
+		got, err := d.ParseDSN(url)
 		assert.NoError(t, err)
 		assert.Equal(t, ":memory:", got, "url=%s", url)
 		assert.Equal(t, "file:/"+testMemoryName+"?"+defaultBusyPragma+"&vfs=memdb",

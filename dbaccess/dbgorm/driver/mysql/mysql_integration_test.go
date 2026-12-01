@@ -26,7 +26,7 @@ type integrationModel struct {
 
 func (integrationModel) TableName() string { return "dbgorm_mysql_driver_test" }
 
-// TestNewWithRealMySQL 走 dbgorm 的完整链路：URL 匹配 dialector → ParseURL 取库名 →
+// TestNewWithRealMySQL 走 dbgorm 的完整链路：DSN 匹配 dialector → ParseDSN 取库名 →
 // Dialector 把 mysql:// 归一化成 go-sql-driver DSN → gorm.Open → 真实读写。
 //
 // 同包的单元测试只覆盖 URL 解析，Open 这一层此前没有真实服务端覆盖，而它恰是把
@@ -35,7 +35,7 @@ func (integrationModel) TableName() string { return "dbgorm_mysql_driver_test" }
 func TestNewWithRealMySQL(t *testing.T) {
 	uri := envOr(gtest.MySQLURI, gtest.DefaultMySQLURI)
 
-	db, err := dbgorm.New(&dbgorm.Config{URL: uri})
+	db, err := dbgorm.New(&dbgorm.Config{DSN: uri})
 	if err != nil {
 		t.Skipf("skip mysql-dependent test: %v", err)
 	}
@@ -56,6 +56,6 @@ func TestNewWithRealMySQL(t *testing.T) {
 	assert.Equal(t, created.ID, got.ID)
 	assert.Equal(t, "alice", got.Name)
 
-	// ParseURL 从 URL path 取到的库名必须真正生效
+	// ParseDSN 从 DSN path 取到的库名必须真正生效
 	assert.Equal(t, "demo", db.Migrator().CurrentDatabase())
 }

@@ -20,22 +20,22 @@ func (d *dialector) Name() string {
 	return "mysql"
 }
 
-func (d *dialector) MatchURL(urlStr string) bool {
-	return strings.HasPrefix(strings.ToLower(urlStr), "mysql://")
+func (d *dialector) MatchDSN(dsn string) bool {
+	return strings.HasPrefix(strings.ToLower(dsn), "mysql://")
 }
 
-func (d *dialector) Dialector(urlStr string) gorm.Dialector {
-	connStr, err := normalizeMySQLURI(urlStr)
+func (d *dialector) Dialector(dsn string) gorm.Dialector {
+	connStr, err := normalizeMySQLURI(dsn)
 	if err != nil {
-		return mysql.Open(urlStr)
+		return mysql.Open(dsn)
 	}
 	return mysql.Open(connStr)
 }
 
-func (d *dialector) ParseURL(urlStr string) (string, error) {
-	u, err := url.Parse(urlStr)
+func (d *dialector) ParseDSN(dsn string) (string, error) {
+	u, err := url.Parse(dsn)
 	if err != nil {
-		return "", fmt.Errorf("parse mysql uri failed: %w", err)
+		return "", fmt.Errorf("parse mysql dsn failed: %w", err)
 	}
 	return strings.TrimPrefix(u.Path, "/"), nil
 }

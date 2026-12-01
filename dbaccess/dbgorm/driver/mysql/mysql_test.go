@@ -63,16 +63,16 @@ func TestDialectorName(t *testing.T) {
 	assert.Equal(t, "mysql", d.Name())
 }
 
-func TestDialectorMatchURL(t *testing.T) {
+func TestDialectorMatchDSN(t *testing.T) {
 	d := &dialector{}
-	assert.True(t, d.MatchURL("mysql://root:123456@127.0.0.1:3306/demo"))
-	assert.True(t, d.MatchURL("MYSQL://root:123456@127.0.0.1:3306/demo"))
-	assert.False(t, d.MatchURL("postgres://postgres:123456@127.0.0.1:5432/demo"))
+	assert.True(t, d.MatchDSN("mysql://root:123456@127.0.0.1:3306/demo"))
+	assert.True(t, d.MatchDSN("MYSQL://root:123456@127.0.0.1:3306/demo"))
+	assert.False(t, d.MatchDSN("postgres://postgres:123456@127.0.0.1:5432/demo"))
 }
 
-func TestDialectorParseURL(t *testing.T) {
+func TestDialectorParseDSN(t *testing.T) {
 	d := &dialector{}
-	db, err := d.ParseURL("mysql://root:123456@127.0.0.1:3306/demo?charset=utf8mb4")
+	db, err := d.ParseDSN("mysql://root:123456@127.0.0.1:3306/demo?charset=utf8mb4")
 	assert.Nil(t, err)
 	assert.Equal(t, "demo", db)
 }

@@ -56,7 +56,7 @@ func main() {
 - 日志 caller 默认已校准到业务调用 db 操作的那一行（`dbgorm=3`、`dbredis=4`、`dbes=6`）。若业务在 db 调用前又套了额外封装层，用各包的 `WithCallerSkip` 微调。
 
 ```go
-db, err := dbgorm.New(&dbgorm.Config{URL: "mysql://root:pwd@127.0.0.1:3306/demo"},
+db, err := dbgorm.New(&dbgorm.Config{DSN: "mysql://root:pwd@127.0.0.1:3306/demo"},
     dbgorm.WithLogConfig(customLogCfg), // 可选，默认跟随全局配置
 )
 ```
@@ -79,8 +79,8 @@ import "github.com/morehao/golib/dbaccess/dbgorm"
 
 ```go
 type GormConfig struct {
-    URL             string        // 数据库连接 URL（必须使用 URI 格式）
-    Service         string        // 服务名（可选，默认从 URL 解析数据库名）
+    DSN             string        // 数据库连接 DSN（必须使用带 scheme 的 URI 格式，如 mysql://）
+    Service         string        // 服务名（可选，默认从 DSN 解析数据库名）
     MaxSqlLen       int           // 日志最大 SQL 长度
     SlowThreshold   time.Duration // 慢 SQL 阈值
     MaxIdleConns    int           // 最大空闲连接数
@@ -89,9 +89,9 @@ type GormConfig struct {
 }
 ```
 
-#### URL 格式支持
+#### DSN 格式支持
 
-支持的数据库连接 URL 格式（必须使用 URI 格式）：
+支持的数据库连接 DSN 格式（必须是带 scheme 的 URI，driver 内部再归一化为各驱动的原生 DSN）：
 
 **MySQL：**
 ```go
@@ -114,7 +114,7 @@ type GormConfig struct {
 "sqlite://data/app.db?_pragma=journal_mode(WAL)" // 推荐：直接写 PRAGMA 语句
 ```
 
-SQLite 的 URL 处理遵循以下约定：
+SQLite 的 DSN 处理遵循以下约定：
 
 - scheme 大小写不敏感，`sqlite://` 与 `SQLITE://` 等价。
 - 引擎是**纯 Go 实现**（`github.com/ncruces/go-sqlite3`：SQLite 编译为 wasm 后翻译成 Go）。
@@ -203,7 +203,7 @@ SELECT count(*) FROM <表> WHERE substr(<时间列>, 11, 1) = ' ';
 #### 驱动注册
 
 dialector 通过 `init()` 自注册，**必须显式空导入**对应驱动包，否则 `dbgorm.New` 会报
-`no registered dialector matches url`：
+`no registered dialector matches dsn`：
 
 ```go
 import (
@@ -214,6 +214,27 @@ import (
 ```
 
 按需导入即可，只使用 SQLite 时无需引入 MySQL/PostgreSQL 驱动。
+
+#### 本地集成测试
+
+MySQL / PostgreSQL 驱动的集成测试需要真实服务端，连接串默认取 `gtest` 的约定值（与
+`.env.example`、`docker-compose-dev` 一致），**默认值即可直接跑通**，无需额外配置：
+
+| 后端 | 默认连接串 | 环境变量覆盖 |
+|---|---|---|
+| MySQL | `mysql://root:123456@127.0.0.1:3306/demo` | `MYSQL_URI` |
+| PostgreSQL | `postgres://postgres:123456@127.0.0.1:5432/demo` | `POSTGRES_URI` |
+
+起容器（`docker-compose-dev/mysql` 定义的 `mysql8`：端口 3306、root/123456；PostgreSQL 用 `postgres18`）：
+
+```bash
+# 默认值即对应这两个容器，直接跑：
+go test ./dbaccess/dbgorm/...
+# 连不上时测试会 Skip（而非 fail），需要真实覆盖请确保容器已启动、demo 库存在。
+```
+
+> 注意：集成测试在 `dbgorm.New` 失败时是 `t.Skip`，容器未起时「全绿」可能包含跳过，
+> 需要真实覆盖时用 `-v` 查看 `--- PASS` 而非 `--- SKIP`。
 
 #### 使用示例
 
@@ -241,7 +262,7 @@ func main() {
 
     // 创建数据库连接
     cfg := &dbgorm.GormConfig{
-        URL:             "mysql://root:123456@127.0.0.1:3306/demo?charset=utf8mb4&parseTime=True&loc=Local",
+        DSN:             "mysql://root:123456@127.0.0.1:3306/demo?charset=utf8mb4&parseTime=True&loc=Local",
         Service:         "user-service",
         MaxSqlLen:       1000,
         SlowThreshold:   time.Second,
@@ -552,9 +573,9 @@ import "github.com/morehao/golib/dbaccess/gormplugin"
 - 慢查询/慢命令
 - 错误信息
 
-### URL 格式要求
+### DSN 格式要求
 
-`dbgorm` 仅支持 URI 格式的数据库连接：
+`dbgorm` 仅支持带 scheme 的 URI 格式连接串（配置字段为 `DSN`，yaml key 为 `dsn`）：
 - MySQL：必须以 `mysql://` 开头
 - PostgreSQL：必须以 `postgres://` 或 `postgresql://` 开头
 - SQLite：必须以 `sqlite://` 开头（大小写不敏感）
