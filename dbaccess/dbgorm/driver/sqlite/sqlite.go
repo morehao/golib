@@ -1,6 +1,6 @@
 // Package sqlite 为 dbgorm 提供 SQLite dialector。
 //
-// 支持的 URL 形式（scheme 大小写不敏感）：
+// 支持的 DSN 形式（scheme 大小写不敏感）：
 //
 //	sqlite://:memory:               内存库，连接池内共享同一个库
 //	sqlite:///abs/path/app.db       绝对路径
@@ -119,27 +119,27 @@ func (d *dialector) Name() string {
 	return "sqlite"
 }
 
-func (d *dialector) MatchURL(urlStr string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(urlStr)), scheme)
+func (d *dialector) MatchDSN(dsn string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(dsn)), scheme)
 }
 
-// Open 用 dbgorm 约定的 sqlite:// URL 构造方言。
+// Open 用 dbgorm 约定的 sqlite:// DSN 构造方言。
 //
 // 导出它是为了让测试与高级用法复用同一条归一化路径：直接调 gormlite.Open
 // 会绕过 busy_timeout 注入等行为，测试也就跑在与生产不同的 DSN 上。
 //
 // 每次调用都会为匿名内存库分配一个新库名（见 newMemoryName），所以两次 Open
 // 拿到的是两个互不可见的空库。
-func Open(urlStr string) gorm.Dialector {
-	return gormlite.Open(buildDSN(urlStr, newMemoryName()))
+func Open(dsn string) gorm.Dialector {
+	return gormlite.Open(buildDSN(dsn, newMemoryName()))
 }
 
-func (d *dialector) Dialector(urlStr string) gorm.Dialector {
-	return Open(urlStr)
+func (d *dialector) Dialector(dsn string) gorm.Dialector {
+	return Open(dsn)
 }
 
-func (d *dialector) ParseURL(urlStr string) (string, error) {
-	path, _ := splitPathQuery(stripScheme(urlStr))
+func (d *dialector) ParseDSN(dsn string) (string, error) {
+	path, _ := splitPathQuery(stripScheme(dsn))
 	path = stripFileScheme(path)
 	if path == "" {
 		return memoryDB, nil
@@ -147,7 +147,7 @@ func (d *dialector) ParseURL(urlStr string) (string, error) {
 	return path, nil
 }
 
-// buildDSN 把 sqlite:// URL 归一化为驱动 DSN。
+// buildDSN 把 sqlite:// DSN 归一化为驱动 DSN。
 //
 // 路径与查询参数分开处理：file: URI 会按 URI 规则做百分号解码，因此路径中
 // 的 %、?、# 必须转义，否则含这些字符的既有路径会被解析到别处。
@@ -156,13 +156,13 @@ func (d *dialector) ParseURL(urlStr string) (string, error) {
 //
 // memoryName 是匿名内存库（:memory:）在 memdb VFS 中的库名；生产路径由
 // Open 用 newMemoryName 生成，保证不同 Open 之间互不可见。
-func buildDSN(urlStr, memoryName string) string {
-	path, rawQuery := splitPathQuery(stripScheme(urlStr))
+func buildDSN(dsn, memoryName string) string {
+	path, rawQuery := splitPathQuery(stripScheme(dsn))
 
 	params, ok := parseQuery(rawQuery)
 	if !ok {
 		// query 畸形：不注入、原样交给驱动，由 gorm.Open 报错。
-		// Dialector(url) 没有 error 返回值，只能这样处理；但 file: 前缀仍要补，
+		// Dialector(dsn) 没有 error 返回值，只能这样处理；但 file: 前缀仍要补，
 		// 否则内存库连开都开不起来。
 		switch {
 		case isAnonymousMemory(path):

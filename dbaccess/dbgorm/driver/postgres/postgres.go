@@ -20,23 +20,23 @@ func (d *dialector) Name() string {
 	return "postgres"
 }
 
-func (d *dialector) MatchURL(urlStr string) bool {
-	lower := strings.ToLower(urlStr)
+func (d *dialector) MatchDSN(dsn string) bool {
+	lower := strings.ToLower(dsn)
 	return strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://")
 }
 
-func (d *dialector) Dialector(urlStr string) gorm.Dialector {
-	return postgres.Open(urlStr)
+func (d *dialector) Dialector(dsn string) gorm.Dialector {
+	return postgres.Open(dsn)
 }
 
-func (d *dialector) ParseURL(urlStr string) (string, error) {
-	u, err := url.Parse(urlStr)
+func (d *dialector) ParseDSN(dsn string) (string, error) {
+	u, err := url.Parse(dsn)
 	if err != nil {
-		return "", fmt.Errorf("parse postgres uri failed: %w", err)
+		return "", fmt.Errorf("parse postgres dsn failed: %w", err)
 	}
 	db := strings.TrimPrefix(u.Path, "/")
 	if db == "" {
-		return "", fmt.Errorf("database name is required in postgres uri")
+		return "", fmt.Errorf("database name is required in postgres dsn")
 	}
 	return db, nil
 }

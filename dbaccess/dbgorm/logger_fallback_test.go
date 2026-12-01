@@ -22,7 +22,7 @@ func TestNewWithoutLogConfigOption(t *testing.T) {
 		err error
 	)
 	require.NotPanics(t, func() {
-		db, err = dbgorm.New(&dbgorm.Config{URL: "sqlite://:memory:"})
+		db, err = dbgorm.New(&dbgorm.Config{DSN: "sqlite://:memory:"})
 	})
 	require.NoError(t, err)
 	require.NotNil(t, db)
@@ -40,7 +40,7 @@ func TestNewWithNilLogConfig(t *testing.T) {
 		err error
 	)
 	require.NotPanics(t, func() {
-		db, err = dbgorm.New(&dbgorm.Config{URL: "sqlite://:memory:"}, dbgorm.WithLogConfig(nil))
+		db, err = dbgorm.New(&dbgorm.Config{DSN: "sqlite://:memory:"}, dbgorm.WithLogConfig(nil))
 	})
 	require.NoError(t, err)
 	require.NotNil(t, db)

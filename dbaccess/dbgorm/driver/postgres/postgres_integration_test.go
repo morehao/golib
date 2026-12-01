@@ -26,7 +26,7 @@ type integrationModel struct {
 
 func (integrationModel) TableName() string { return "dbgorm_postgres_driver_test" }
 
-// TestNewWithRealPostgres 走 dbgorm 的完整链路：URL 匹配 dialector → ParseURL 取库名
+// TestNewWithRealPostgres 走 dbgorm 的完整链路：DSN 匹配 dialector → ParseDSN 取库名
 // （空库名必须报错）→ postgres.Open → gorm.Open → 真实读写。
 //
 // 同包的单元测试只覆盖 URL 解析，Open 这一层此前没有真实服务端覆盖。本机 docker
@@ -34,7 +34,7 @@ func (integrationModel) TableName() string { return "dbgorm_postgres_driver_test
 func TestNewWithRealPostgres(t *testing.T) {
 	uri := envOr(gtest.PostgresURI, gtest.DefaultPostgresURI)
 
-	db, err := dbgorm.New(&dbgorm.Config{URL: uri})
+	db, err := dbgorm.New(&dbgorm.Config{DSN: uri})
 	if err != nil {
 		t.Skipf("skip postgres-dependent test: %v", err)
 	}
@@ -55,6 +55,6 @@ func TestNewWithRealPostgres(t *testing.T) {
 	assert.Equal(t, created.ID, got.ID)
 	assert.Equal(t, "alice", got.Name)
 
-	// ParseURL 从 URL path 取到的库名必须真正生效
+	// ParseDSN 从 DSN path 取到的库名必须真正生效
 	assert.Equal(t, "demo", db.Migrator().CurrentDatabase())
 }

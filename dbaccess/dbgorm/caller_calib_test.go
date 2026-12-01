@@ -58,7 +58,7 @@ func TestGormCallerSkipDefaultConsistent(t *testing.T) {
 			Writers:    []glog.WriterConfig{{Type: glog.WriterFile, Dir: dir}},
 			LoggerType: lt,
 		}
-		db, err := dbgorm.New(&dbgorm.Config{URL: "sqlite://:memory:"}, dbgorm.WithLogConfig(cfg))
+		db, err := dbgorm.New(&dbgorm.Config{DSN: "sqlite://:memory:"}, dbgorm.WithLogConfig(cfg))
 		require.NoError(t, err)
 		require.NoError(t, db.AutoMigrate(&calibModel{}))
 

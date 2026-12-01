@@ -14,9 +14,9 @@ var registeredDialectors = make(map[string]DialectorFactory)
 
 type DialectorFactory interface {
 	Name() string
-	MatchURL(url string) bool
-	Dialector(url string) gorm.Dialector
-	ParseURL(url string) (database string, err error)
+	MatchDSN(dsn string) bool
+	Dialector(dsn string) gorm.Dialector
+	ParseDSN(dsn string) (database string, err error)
 }
 
 func Register(name string, factory DialectorFactory) {
@@ -26,7 +26,7 @@ func Register(name string, factory DialectorFactory) {
 }
 
 type Config struct {
-	URL             string        `yaml:"url"`
+	DSN             string        `yaml:"dsn"`
 	Service         string        `yaml:"service"`
 	MaxSqlLen       int           `yaml:"max_sql_len"`
 	SlowThreshold   time.Duration `yaml:"slow_threshold"`
@@ -65,14 +65,14 @@ func New(cfg *Config, opts ...Option) (*gorm.DB, error) {
 		opt.apply(cfg)
 	}
 
-	factory, err := matchDialector(cfg.URL)
+	factory, err := matchDialector(cfg.DSN)
 	if err != nil {
 		return nil, fmt.Errorf("match dialector failed: %w", err)
 	}
 
-	database, parseErr := factory.ParseURL(cfg.URL)
+	database, parseErr := factory.ParseDSN(cfg.DSN)
 	if parseErr != nil {
-		return nil, fmt.Errorf("parse url failed: %w", parseErr)
+		return nil, fmt.Errorf("parse dsn failed: %w", parseErr)
 	}
 
 	service := cfg.Service
@@ -92,7 +92,7 @@ func New(cfg *Config, opts ...Option) (*gorm.DB, error) {
 		return nil, fmt.Errorf("create logger failed: %w", logErr)
 	}
 
-	db, err := gorm.Open(factory.Dialector(cfg.URL), &gorm.Config{
+	db, err := gorm.Open(factory.Dialector(cfg.DSN), &gorm.Config{
 		Logger: customLogger,
 	})
 	if err != nil {
@@ -119,14 +119,14 @@ func New(cfg *Config, opts ...Option) (*gorm.DB, error) {
 	return db, nil
 }
 
-func matchDialector(url string) (DialectorFactory, error) {
+func matchDialector(dsn string) (DialectorFactory, error) {
 	registeredDialectorsMu.RLock()
 	defer registeredDialectorsMu.RUnlock()
 
 	for _, factory := range registeredDialectors {
-		if factory.MatchURL(url) {
+		if factory.MatchDSN(dsn) {
 			return factory, nil
 		}
 	}
-	return nil, fmt.Errorf("no registered dialector matches url, make sure to import the driver (e.g. _ \"github.com/morehao/golib/dbaccess/dbgorm/driver/mysql\")")
+	return nil, fmt.Errorf("no registered dialector matches dsn, make sure to import the driver (e.g. _ \"github.com/morehao/golib/dbaccess/dbgorm/driver/mysql\")")
 }
