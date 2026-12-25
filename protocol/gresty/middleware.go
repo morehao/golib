@@ -13,9 +13,10 @@ import (
 
 // loggingMiddleware 输出与 ghttp 对齐的请求/响应日志。
 type loggingMiddleware struct {
-	logger   glog.Logger
-	service  string
-	logLevel glog.Level
+	omitRequestBody, omitResponseBody bool
+	logger                            glog.Logger
+	service                           string
+	logLevel                          glog.Level
 }
 
 func newLoggingMiddleware(logger glog.Logger, service string, logLevel glog.Level) *loggingMiddleware {
@@ -54,13 +55,13 @@ func (m *loggingMiddleware) handle(_ *resty.Client, resp *resty.Response) error 
 		gconstant.KeyAppRequestDurationMs, gutil.GetRequestCost(resp.Request.StartTime, time.Now()),
 	}
 
-	if len(reqBody) > 0 {
+	if !m.omitRequestBody && len(reqBody) > 0 {
 		fields = append(fields, gconstant.KeyHttpRequestBody,
 			string(protocol.TruncateBytes(reqBody, maxLogSize)))
 	}
 
 	// 流式请求不记响应体（读了就等于缓冲，破坏流式语义）。
-	if !resp.Request.IsResponseDoNotParse {
+	if !m.omitResponseBody && !resp.Request.IsResponseDoNotParse {
 		fields = append(fields, gconstant.KeyHttpResponseBody,
 			string(protocol.TruncateBytes(resp.Bytes(), maxLogSize)))
 	}
@@ -71,7 +72,7 @@ func (m *loggingMiddleware) handle(_ *resty.Client, resp *resty.Response) error 
 
 	// 失败固定 Errorw；成功按 logLevel 分级（info → Infow，其余 debug → Debugw）。
 	if resp.IsStatusFailure() {
-		if resp.Request.ResultError != nil {
+		if !m.omitResponseBody && resp.Request.ResultError != nil {
 			fields = append(fields, gconstant.KeyAppErrorMessage, resp.Request.ResultError)
 		} else {
 			fields = append(fields, gconstant.KeyAppErrorMessage, resp.Status())

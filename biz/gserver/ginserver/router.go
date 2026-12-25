@@ -15,7 +15,8 @@ type RouterGroupsOption func(*routerGroupsConfig)
 
 type routerGroupsConfig struct {
 	// traceEnabled 控制是否挂载 gin 追踪中间件（ginmiddleware.Trace）。
-	traceEnabled bool
+	traceEnabled     bool
+	disableAccessLog bool
 }
 
 func defaultRouterGroupsConfig() routerGroupsConfig {
@@ -44,6 +45,11 @@ func WithoutTrace() RouterGroupsOption {
 	return func(c *routerGroupsConfig) {
 		c.traceEnabled = false
 	}
+}
+
+// WithoutAccessLog 禁用默认访问日志，允许调用方在全局或分组自行配置日志策略。
+func WithoutAccessLog() RouterGroupsOption {
+	return func(c *routerGroupsConfig) { c.disableAccessLog = true }
 }
 
 // VersionGroup 描述一个 API 版本分组：Version 为版本号（如 v1），
@@ -84,7 +90,9 @@ func NewRouterGroups(engine *gin.Engine, appName string, versions []VersionGroup
 		if cfg.traceEnabled {
 			group.Use(ginmiddleware.Trace())
 		}
-		group.Use(ginmiddleware.AccessLog())
+		if !cfg.disableAccessLog {
+			group.Use(ginmiddleware.AccessLog())
+		}
 		if len(vg.Middlewares) > 0 {
 			group.Use(vg.Middlewares...)
 		}

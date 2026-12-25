@@ -329,3 +329,18 @@ func TestDao_StringIDEntity(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, list, 2)
 }
+
+func TestWithoutErrorSnapshot(t *testing.T) {
+	db := newTestDB(t)
+	ctx := context.Background()
+	dao := NewDao[softEntity, []softEntity, uint]("missing_table", "private", nil, WithoutErrorSnapshot()).WithTx(db)
+	row := softEntity{Name: "private-value"}
+	legacy := NewDao[softEntity, []softEntity, uint]("missing_table", "private", nil).WithTx(db)
+	err := legacy.Insert(ctx, &row)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), row.Name)
+	for _, err := range []error{dao.Insert(ctx, &row), dao.BatchInsert(ctx, []softEntity{row}), dao.UpdateByID(ctx, 1, &row), dao.UpdateMap(ctx, 1, map[string]any{"name": row.Name})} {
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), row.Name)
+	}
+}

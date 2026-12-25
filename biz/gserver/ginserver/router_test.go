@@ -86,3 +86,13 @@ func TestRouterGroupsSkipsBlankVersion(t *testing.T) {
 	groups := NewRouterGroups(engine, "app", []VersionGroup{{Version: ""}, {Version: "v1"}})
 	assert.Equal(t, []string{"v1"}, groups.Versions())
 }
+
+func TestWithoutAccessLog(t *testing.T) {
+	for _, tc := range []struct {
+		opts []RouterGroupsOption
+		want int
+	}{{nil, 2}, {[]RouterGroupsOption{WithoutAccessLog()}, 1}, {[]RouterGroupsOption{WithoutTrace(), WithoutAccessLog()}, 0}} {
+		g := NewRouterGroups(gin.New(), "app", []VersionGroup{{Version: "v1"}}, tc.opts...).MustGetGroup("v1")
+		assert.Len(t, g.Handlers, tc.want)
+	}
+}
