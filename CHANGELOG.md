@@ -26,6 +26,19 @@
 
 ## [Unreleased]
 
+### ⚠️ Breaking Changes（mqaccess）：内部日志桥接下放到各引擎子包
+
+移除顶层 `mqaccess.SetBrokerInternalLog`。原实现让顶层 `mqaccess` 直接 import `amqp091-go` 与
+rocketmq `rlog`，任何导入 `mqaccess` 的调用方（包括只用 NATS 的）都会被带上两个 MQ 客户端依赖。
+现在桥接入口放在本来就要依赖对应 SDK 的引擎子包：
+
+- `mqaccess/rabbitmq.SetBrokerInternalLog(glog.Logger)`：nil 复位为 amqp091 默认的 `NullLogger`。
+- `mqaccess/rocketmq.SetBrokerInternalLog(glog.Logger)`：nil 复位为丢弃 logger（rlog 无默认 logger getter）。
+- 顶层 `mqaccess` 不再 import 任何官方客户端 SDK，`mqaccess/rabbitmq` 与 `mqaccess/rocketmq` 也不再
+  通过顶层包互相带上对方的 SDK。
+
+迁移：把 `mqaccess.SetBrokerInternalLog(l)` 换成实际使用引擎的子包入口；两个引擎都用则各调一次。
+
 ### Dependencies：批量升级第三方依赖（允许破坏性）
 
 全仓直接依赖统一升级到最新稳定版（`go build ./...` / `go vet ./...` 全绿，83 个测试包通过）：

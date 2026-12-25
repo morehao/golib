@@ -24,7 +24,8 @@
 //   - 判据：「跨引擎能给出同一个正确语义」的才封；「只能假装一致、实则掩盖差异」或「官方已有成熟实现」
 //     的一律不封、直接透出官方能力。历史上曾一度加入 JetStream/自研重连/延迟顺序等封装，已按此边界收敛移除。
 //
-// 官方内部日志（可选）：各引擎官方客户端内部的诊断日志默认丢弃/打 stderr，可通过
-// SetBrokerInternalLog 显式桥接到 glog（带 db.system=mq、mq.engine 标签）；不调用则不改变任何行为。
-// NATS 官方无内部 logger 接口，不适用。
+// 官方内部日志（可选）：各引擎官方客户端内部的诊断日志默认丢弃/打 stderr，可通过各引擎子包的
+// SetBrokerInternalLog（rabbitmq.SetBrokerInternalLog / rocketmq.SetBrokerInternalLog）显式桥接到
+// glog（带 db.system=mq、mq.engine 标签）；不调用则不改变任何行为。桥接入口放在子包而不是本包，
+// 避免只用 NATS 的调用方被带上官方 MQ 客户端依赖。NATS 官方无内部 logger 接口，不适用。
 package mqaccess

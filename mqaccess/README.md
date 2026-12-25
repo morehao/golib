@@ -275,13 +275,16 @@ goroutine 上，caller 指向运行时，无法落到业务行。
 
 `mqaccess` 自己的「操作日志」由 `Logger.Record` 负责（上表）。除此之外，各官方客户端内部还会打
 「库自身状态/报错」类日志（协议错误、心跳超时、rebalance、offset 异常……），默认被丢弃或打到标准输出。
-需要把这类内部日志也导进 `glog` 时，启动阶段调用一次：
+需要把这类内部日志也导进 `glog` 时，启动阶段按所用引擎分别调用一次：
 
 ```go
 // logger 为任意 glog.Logger；传 nil 表示静默（内部日志丢弃）。
-mqaccess.SetBrokerInternalLog(someGlogLogger)
+rabbitmq.SetBrokerInternalLog(someGlogLogger)
+rocketmq.SetBrokerInternalLog(someGlogLogger)
 ```
 
+- **按引擎放在各自子包**：顶层 `mqaccess` 不再 import 任何官方客户端 SDK；只用 NATS 的调用方不会被
+  带上 amqp091-go / rocketmq-client-go。哪个引擎需要桥接就调用哪个子包的入口（两个都用则调两次）。
 - **显式 opt-in**：不调用时各官方库保持默认行为，`mqaccess` 不改变任何现有行为。
 - **进程级全局、启动时调用一次**：底层是 `amqp091.SetLogger` / `rlog.SetLogger`，非并发安全，勿运行中反复切换。
 - 桥接进来的日志带 `db.system=mq` 与 `mq.engine=<rabbitmq|rocketmq>` 标签，与业务操作日志区分。
