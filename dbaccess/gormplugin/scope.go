@@ -127,7 +127,7 @@ func New(cfg *ScopeConfig) (*ScopePlugin, error) {
 	}, nil
 }
 
-func (p *ScopePlugin) Name() string { return "scope_condition_plugin" }
+func (p *ScopePlugin) Name() string { return p.sharedOnly.registrationName("scope_condition_plugin") }
 
 func (p *ScopePlugin) Initialize(db *gorm.DB) error {
 	if strings.TrimSpace(p.fieldName) == "" || p.resolver == nil {
@@ -145,6 +145,7 @@ func (p *ScopePlugin) Initialize(db *gorm.DB) error {
 	}
 
 	for _, cb := range callbacks {
+		cb.name = p.sharedOnly.registrationName(cb.name)
 		var registerErr error
 		switch cb.typ {
 		case "query":

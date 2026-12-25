@@ -3,6 +3,7 @@ package gormplugin
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/morehao/golib/biz/gcontext"
 	"github.com/morehao/golib/dbaccess/gormdao"
@@ -45,6 +46,8 @@ func AppScopeFilter(ctx context.Context) (value any, inject bool, declared bool)
 	return gcontext.TenantScopeFilter(ctx)
 }
 
+var appScopeMu sync.Mutex
+
 // EnableAppScope 一键为 db 启用「按 app（业务线）隔离」，只作用于给定受控表：
 //   - ScopePlugin：Query/Update/Delete 自动注入 WHERE app_id=?（缺 app fail-closed 返回 ErrAppMissing）；
 //   - CreateAppPlugin：Create 自动把 app_id 写入实体（缺 app 拒绝写入）。
@@ -55,7 +58,7 @@ func AppScopeFilter(ctx context.Context) (value any, inject bool, declared bool)
 //
 // 多组件共享同一 *gorm.DB 是受支持的：对同一 db 的多次 EnableAppScope 调用会**合并**
 // 各自的 tables 到同一份白名单（而不是"重复注册被忽略"），因此后来的组件表同样被隔离。
-// 实现方式：首次调用在 db 上注册一对插件并把可变白名单集合登记到 appScopeRegistry；
+// 实现方式：首次调用在 db 上注册一对插件，通过 GORM Plugins 复用可变白名单；
 // 后续调用只把新表名并入同一集合即可（插件持有该集合指针，立即生效），返回 nil。
 //
 // 需要「跨 app 聚合/运维」时，调用方在请求入口用 gcontext.WithTenantScope(ctx, gcontext.AllScope())，
@@ -65,14 +68,9 @@ func EnableAppScope(db *gorm.DB, tables ...string) error {
 		return errors.New("gormplugin: EnableAppScope requires a non-nil *gorm.DB")
 	}
 
-	// 已注册过：把新表并入共享白名单即可（插件的 inOnly 读同一份集合，实时生效）。
-	// 这保证 A、B 组件先后在同一 db 上启用隔离时，两张表都被隔离——避免后注册被
-	// ErrRegistered 静默丢弃导致 fail-open。
-	if v, ok := appScopeRegistry.Load(db); ok {
-		v.(*sharedTableSet).add(tables...)
-		return nil
-	}
-
+	// GORM Session 共享插件和回调。串行完成整对注册后才允许其他组件追加表。
+	appScopeMu.Lock()
+	defer appScopeMu.Unlock()
 	shared := newSharedTableSet().add(tables...)
 
 	scopePlugin, err := New(&ScopeConfig{
@@ -95,23 +93,21 @@ func EnableAppScope(db *gorm.DB, tables ...string) error {
 		return err
 	}
 
-	// 先登记集合再 Use：即使并发有两个 goroutine 同时首次进入，也只有一个能 LoadOrStore
-	// 成功并继续 Use；失败者转入"合并"分支。这里用 LoadOrStore 保证注册唯一。
-	if actual, loaded := appScopeRegistry.LoadOrStore(db, shared); loaded {
-		// 竞争失败：另一个 goroutine 已注册，把本次 tables 并入它的集合即可。
-		actual.(*sharedTableSet).add(tables...)
+	filter, hasFilter := db.Plugins[scopePlugin.Name()]
+	create, hasCreate := db.Plugins[createPlugin.Name()]
+	if hasFilter || hasCreate {
+		f, okF := filter.(*ScopePlugin)
+		c, okC := create.(*CreateAppPlugin)
+		if !okF || !okC || f.sharedOnly == nil || f.sharedOnly != c.sharedOnly {
+			return gorm.ErrRegistered
+		}
+		f.sharedOnly.add(tables...)
 		return nil
 	}
-
-	if err := db.Use(scopePlugin); err != nil && !errors.Is(err, gorm.ErrRegistered) {
-		appScopeRegistry.Delete(db)
+	if err := db.Use(scopePlugin); err != nil {
 		return err
 	}
-	if err := db.Use(createPlugin); err != nil && !errors.Is(err, gorm.ErrRegistered) {
-		appScopeRegistry.Delete(db)
-		return err
-	}
-	return nil
+	return db.Use(createPlugin)
 }
 
 // TenantGetter 包装基础 *gorm.DB，返回带 ctx 的 getter（即 base.WithContext(ctx)），
