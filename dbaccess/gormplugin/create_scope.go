@@ -95,11 +95,11 @@ func NewCreateAppPlugin(cfg *CreateScopeConfig) (*CreateAppPlugin, error) {
 }
 
 // Name 实现 gorm plugin.Plugin。
-func (p *CreateAppPlugin) Name() string { return "create_scope_plugin" }
+func (p *CreateAppPlugin) Name() string { return p.sharedOnly.registrationName("create_scope_plugin") }
 
 // Initialize 实现 gorm plugin.Plugin：在 gorm:create 之前注册填充回调。
 func (p *CreateAppPlugin) Initialize(db *gorm.DB) error {
-	return db.Callback().Create().Before("gorm:create").Register("gormplugin:create_scope", p.fill)
+	return db.Callback().Create().Before("gorm:create").Register(p.sharedOnly.registrationName("gormplugin:create_scope"), p.fill)
 }
 
 func (p *CreateAppPlugin) fill(db *gorm.DB) {

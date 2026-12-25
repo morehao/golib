@@ -47,7 +47,10 @@ func (s *sharedTableSet) empty() bool {
 	return len(s.set) == 0
 }
 
-// appScopeRegistry 记录每个 *gorm.DB 上已注册的白名单集合，供重复 EnableAppScope
-// 合并表名而非丢弃。用 *gorm.DB 指针作键：同一物理连接池复用同一实例，符合
-// "共享同一 *gorm.DB"的语义。
-var appScopeRegistry sync.Map // map[*gorm.DB]*sharedTableSet
+// 内置 app 插件与调用方自定义插件分别注册。GORM 插件和回调各自按名称去重。
+func (s *sharedTableSet) registrationName(name string) string {
+	if s != nil {
+		return name + ":app"
+	}
+	return name
+}

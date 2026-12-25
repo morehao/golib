@@ -3,6 +3,7 @@ package gcron
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -99,7 +100,7 @@ func TestCronWithoutAppRuns(t *testing.T) {
 	db := newTestDB(t)
 	require.NoError(t, AutoMigrate(db))
 
-	var ran int32
+	var ran atomic.Bool
 	s, err := New(db, nil, WithSeconds(true))
 	require.NoError(t, err)
 	require.NoError(t, s.Register(Task{
@@ -110,12 +111,12 @@ func TestCronWithoutAppRuns(t *testing.T) {
 			if _, ok := gormplugin.AppFrom(ctx); ok {
 				t.Errorf("未设置 AppID 的任务不应携带 app")
 			}
-			ran = 1
+			ran.Store(true)
 			return nil
 		},
 	}))
 	s.Start()
 	t.Cleanup(func() { _ = s.Stop(context.Background()) })
 
-	require.Eventually(t, func() bool { return ran == 1 }, cronWaitTimeout, 20*time.Millisecond)
+	require.Eventually(t, ran.Load, cronWaitTimeout, 20*time.Millisecond)
 }

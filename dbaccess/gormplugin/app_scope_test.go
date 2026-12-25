@@ -141,3 +141,92 @@ func TestEnableAppScope_SharedDBMergesWhitelist_CreateFill(t *testing.T) {
 		t.Error("shared_tbl_b create without app should fail closed, got nil error")
 	}
 }
+
+type tenantRow struct {
+	ID       uint
+	TenantID string
+}
+
+func TestEnableAppScopeWithCustomTenant(t *testing.T) {
+	for _, order := range []string{"tenant-first", "app-first"} {
+		t.Run(order, func(t *testing.T) {
+			db, err := gorm.Open(sqlite.Open("sqlite://:memory:"), &gorm.Config{})
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			check(err)
+			pool, err := db.DB()
+			check(err)
+			defer pool.Close()
+			check(db.AutoMigrate(&tenantRow{}, &sharedA{}, &sharedB{}))
+			enable := func() { check(gormplugin.EnableAppScope(db, sharedA{}.TableName())) }
+			if order == "app-first" {
+				enable()
+			}
+			tables := []string{"tenant_rows"}
+			filter, err := gormplugin.New(&gormplugin.ScopeConfig{FieldName: "tenant_id", OnlyTables: tables, Resolver: gormplugin.AppScopeFilter, MissingScope: func(*gorm.DB, string) error { return gormplugin.ErrAppMissing }})
+			check(err)
+			create, err := gormplugin.NewCreateAppPlugin(&gormplugin.CreateScopeConfig{FieldName: "tenant_id", OnlyTables: tables, Resolver: gormplugin.AppScopeFilter})
+			check(err)
+			check(db.Use(filter))
+			check(db.Use(create))
+			if order == "tenant-first" {
+				enable()
+			}
+			check(gormplugin.EnableAppScope(db.Session(&gorm.Session{}), sharedB{}.TableName()))
+			for _, id := range []string{"one", "two"} {
+				scoped := db.WithContext(sharedAppCtx(id))
+				a, b, row := sharedA{}, sharedB{}, tenantRow{}
+				check(scoped.Create(&a).Error)
+				check(scoped.Create(&b).Error)
+				check(scoped.Create(&row).Error)
+				if a.AppID != id || b.AppID != id || row.TenantID != id {
+					t.Fatalf("scope missing: %+v %+v %+v", a, b, row)
+				}
+			}
+			for _, m := range []any{&sharedA{}, &sharedB{}, &tenantRow{}} {
+				var n int64
+				if db.Model(m).Count(&n).Error == nil || db.Create(m).Error == nil {
+					t.Fatal("missing scope accepted")
+				}
+				scoped := db.WithContext(sharedAppCtx("one"))
+				check(scoped.Model(m).Count(&n).Error)
+				if n != 1 {
+					t.Fatalf("%T: count %d", m, n)
+				}
+				for _, result := range []*gorm.DB{scoped.Model(m).Where("id > 0").Update("id", gorm.Expr("id")), scoped.Where("id > 0").Delete(m)} {
+					check(result.Error)
+					if result.RowsAffected != 1 {
+						t.Fatalf("%T: affected %d", m, result.RowsAffected)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestEnableAppScopeRejectsPartialRegistration(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("sqlite://:memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if err := gormplugin.EnableAppScope(db, "a"); err != nil {
+		t.Fatal(err)
+	}
+	for name, plugin := range db.Plugins {
+		if _, ok := plugin.(*gormplugin.CreateAppPlugin); ok {
+			delete(db.Plugins, name)
+		}
+	}
+	if err := gormplugin.EnableAppScope(db, "b"); err != gorm.ErrRegistered {
+		t.Fatalf("incomplete plugin pair: %v", err)
+	}
+}
