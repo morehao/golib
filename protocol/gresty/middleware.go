@@ -14,6 +14,7 @@ import (
 // loggingMiddleware 输出与 ghttp 对齐的请求/响应日志。
 type loggingMiddleware struct {
 	omitRequestBody, omitResponseBody bool
+	omitURL                           bool
 	logger                            glog.Logger
 	service                           string
 	logLevel                          glog.Level
@@ -49,12 +50,14 @@ func (m *loggingMiddleware) handle(_ *resty.Client, resp *resty.Response) error 
 	fields := []any{
 		gconstant.KeyService, m.service,
 		gconstant.KeyNetworkProtocolName, gconstant.ValueNetworkProtoHTTP,
-		gconstant.KeyUrlFull, fullURL(resp),
 		gconstant.KeyHttpRequestMethod, resp.Request.Method,
 		gconstant.KeyHttpResponseStatusCode, resp.StatusCode(),
 		gconstant.KeyAppRequestDurationMs, gutil.GetRequestCost(resp.Request.StartTime, time.Now()),
 	}
 
+	if !m.omitURL {
+		fields = append(fields, gconstant.KeyUrlFull, fullURL(resp))
+	}
 	if !m.omitRequestBody && len(reqBody) > 0 {
 		fields = append(fields, gconstant.KeyHttpRequestBody,
 			string(protocol.TruncateBytes(reqBody, maxLogSize)))
@@ -66,7 +69,7 @@ func (m *loggingMiddleware) handle(_ *resty.Client, resp *resty.Response) error 
 			string(protocol.TruncateBytes(resp.Bytes(), maxLogSize)))
 	}
 
-	if resp.Request.QueryParams != nil {
+	if !m.omitURL && resp.Request.QueryParams != nil {
 		fields = append(fields, gconstant.KeyUrlQuery, resp.Request.QueryParams.Encode())
 	}
 

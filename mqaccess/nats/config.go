@@ -23,6 +23,13 @@ type Config struct {
 	// ConnectTimeout 是建连超时；<=0 时用默认值（defaultConnectTimeout）。
 	ConnectTimeout time.Duration
 
+	// DrainTimeout 为正时同时限制底层排空与 Close 的等待时间。
+	DrainTimeout time.Duration
+	// PingInterval 为正时覆盖 nats.go 的心跳间隔。
+	PingInterval time.Duration
+	// MaxReconnects 为 nil 时沿用 nats.go 默认值，0 禁止重连，-1 无限重连。
+	MaxReconnects *int
+
 	// --- 可选认证，按需填写其中一组 ---
 
 	// User / Password 用于基本用户名密码认证。

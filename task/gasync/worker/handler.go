@@ -144,7 +144,7 @@ func (w *Worker) process(taskType string, task *gasync.AsyncTask) {
 	if lc != nil {
 		if err := lc.BeforeExecute(taskCtx, task); err != nil {
 			if errors.Is(err, ErrSkip) {
-				w.saveResult(task, gasync.Result{
+				w.saveResult(taskCtx, task, gasync.Result{
 					Outcome:  gasync.OutcomeSkipped,
 					Failure:  gasync.FailureSkipped,
 					Duration: time.Since(start),
@@ -159,7 +159,7 @@ func (w *Worker) process(taskType string, task *gasync.AsyncTask) {
 				Err:      err,
 				Duration: time.Since(start),
 			}
-			w.saveResult(task, res, w.buildCallback(h, task, res.Outcome, res.Failure, err))
+			w.saveResult(taskCtx, task, res, w.buildCallback(h, task, res.Outcome, res.Failure, err))
 			w.emit("failed", task, attempt, time.Since(start), err)
 			return
 		}
@@ -234,7 +234,7 @@ func (w *Worker) process(taskType string, task *gasync.AsyncTask) {
 		return
 	}
 
-	w.saveResult(task, res, w.buildCallback(h, task, res.Outcome, res.Failure, err))
+	w.saveResult(taskCtx, task, res, w.buildCallback(h, task, res.Outcome, res.Failure, err))
 
 	switch res.Outcome {
 	case gasync.OutcomeSucceeded:
@@ -377,10 +377,10 @@ func topStackFrame(stack []byte) string {
 	return strings.Join(out, "\n")
 }
 
-// saveResult 调 src.Save。ctx 与执行期上下文解耦（否则停机取消会让整个保存回滚），
+// saveResult 保留 ScopeInjector 的值，取消信号和截止时间与执行期解耦（否则停机取消会让整个保存回滚），
 // 但带独立超时，避免 Save 卡死拖住停机。
-func (w *Worker) saveResult(task *gasync.AsyncTask, res gasync.Result, cb gasync.EnsureFunc) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(w.baseCtx), w.cfg.ShutdownTimeout)
+func (w *Worker) saveResult(taskCtx context.Context, task *gasync.AsyncTask, res gasync.Result, cb gasync.EnsureFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(taskCtx), w.cfg.ShutdownTimeout)
 	defer cancel()
 	if err := w.src.Save(ctx, task, res, cb); err != nil {
 		if errors.Is(err, gasync.ErrLeaseLost) {

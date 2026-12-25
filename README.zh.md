@@ -70,6 +70,12 @@ go get github.com/morehao/golib
 - **gmiddleware**: Gin 中间件，包含 JWT 认证、CORS、访问日志、Token 黑名单
 - **gtest**: 可复用测试工具包（贴合 Go 主流）：环境来源、每用例独立库、HTTP/gin 助手、声明式 storage 契约套件。见 [gtest/README.md](gtest/README.md)
 
+### 请求与任务上下文
+
+入口校验请求 ID 后调用 `gincontext.SetRequestID` 同步 Gin 和标准上下文。非 Gin 入口可用 `gutil.WithRequestID`，供 glog 与 gtrace 读取。gasync Worker 的 ScopeInjector 只调用一次，Save 复用其上下文值并单独设置超时。Source 调用本地钩子时应传入从 Save 派生的上下文。
+
+`mqaccess/nats.Config` 支持 PingInterval、DrainTimeout 和 MaxReconnects。后者为指针，nil 保留默认值，0 禁止重连，-1 无限重连。
+
 ### 特性
 - 业务场景贴合，开箱即用
 - 统一错误码规范
@@ -446,7 +452,7 @@ err = elector.Run(ctx, distlock.Callbacks{
 
 ### 子组件
 - **ghttp**: 增强的 HTTP 客户端，支持结构体映射、连接池、智能重试等功能
-- **gresty**: 基于 Resty 的 HTTP 客户端封装，支持 SSE（Server-Sent Events）。`gresty.WithoutRequestBodyLog()` 和 `gresty.WithoutResponseBodyLog()` 分别关闭默认日志的请求体、响应体。URL 与查询参数仍会记录，请勿在其中携带密钥
+- **gresty**: 基于 Resty 的 HTTP 客户端封装，支持 SSE（Server-Sent Events）。`gresty.WithoutRequestBodyLog()` 和 `gresty.WithoutResponseBodyLog()` 分别关闭默认日志的请求体、响应体。默认记录 URL 与查询参数，使用 `gresty.WithoutURLLog()` 省略两者及 Resty 底层日志，调用方仍需保护返回的原始错误
 
 ### 特性
 - 支持结构体自动映射

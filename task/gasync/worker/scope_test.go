@@ -11,9 +11,23 @@ import (
 
 type scopeInjKey struct{}
 
+type scopeSource struct {
+	*memSource
+	saved chan string
+}
+
+func (s *scopeSource) Save(ctx context.Context, task *gasync.AsyncTask, r gasync.Result, cb gasync.EnsureFunc) error {
+	scope, _ := ctx.Value(scopeInjKey{}).(string)
+	if _, ok := ctx.Deadline(); !ok || ctx.Err() != nil {
+		scope = "invalid save budget"
+	}
+	s.saved <- scope
+	return s.memSource.Save(ctx, task, r, cb)
+}
+
 // TestWorker_ScopeInjector 执行前把 task.Scope 注入 handler 的 ctx（T2.1）。
 func TestWorker_ScopeInjector(t *testing.T) {
-	src := newMemSource()
+	src := &scopeSource{newMemSource(), make(chan string, 1)}
 	src.push("invoice", &gasync.AsyncTask{ID: "task-1", Type: "invoice", Scope: "tenantA"})
 
 	var gotScope string
@@ -51,6 +65,9 @@ func TestWorker_ScopeInjector(t *testing.T) {
 	cancel()
 	<-done
 
+	if got := <-src.saved; got != "tenantA" {
+		t.Fatalf("save scope=%q", got)
+	}
 	if gotScope != "tenantA" {
 		t.Fatalf("handler ctx scope = %q, want tenantA", gotScope)
 	}

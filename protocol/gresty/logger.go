@@ -25,3 +25,10 @@ func (g *glogAdapter) Errorf(format string, v ...any) {
 func (g *glogAdapter) Warnf(format string, v ...any) {
 	g.logger.Warnf(context.Background(), format, v...)
 }
+
+// Resty 格式化后的诊断信息无法可靠分离 URL，关闭该通道，仍保留结构化请求日志。
+type silentRestyLogger struct{}
+
+func (silentRestyLogger) Debugf(string, ...any) {}
+func (silentRestyLogger) Warnf(string, ...any)  {}
+func (silentRestyLogger) Errorf(string, ...any) {}

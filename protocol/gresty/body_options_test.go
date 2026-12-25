@@ -44,3 +44,27 @@ func TestBodyLogOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestWithoutURLLog(t *testing.T) {
+	for _, status := range []int{200, 503} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("token") != "private" || r.URL.Query().Get("inline") != "secret" {
+				t.Error("query changed")
+			}
+			w.WriteHeader(status)
+		}))
+		defer srv.Close()
+		log := newCaptureLogger()
+		c := NewClient(&protocol.HttpClientConfig{Host: srv.URL, Module: "test"}, WithLogger(log), WithoutURLLog())
+		res, _ := c.Get(context.Background(), "/?inline=secret", protocol.RequestOption{RequestBody: map[string]string{"token": "private"}})
+		require.NotNil(t, res)
+		require.Equal(t, status, res.HttpCode)
+		entries := log.snapshot()
+		require.NotEmpty(t, entries)
+		for _, entry := range entries {
+			assert.NotContains(t, entry.kvKeys(), gconstant.KeyUrlQuery)
+			assert.NotContains(t, entry.kvKeys(), gconstant.KeyUrlFull)
+			assert.Contains(t, entry.kvKeys(), gconstant.KeyHttpResponseStatusCode)
+		}
+	}
+}

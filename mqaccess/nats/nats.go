@@ -67,6 +67,15 @@ func New(cfg *Config, opts ...mqaccess.Option) (*Client, error) {
 		nats.Timeout(connectTimeout(cfg)),
 		nats.ClosedHandler(func(*nats.Conn) { close(closed) }),
 	}
+	if cfg.DrainTimeout > 0 {
+		natsOpts = append(natsOpts, nats.DrainTimeout(cfg.DrainTimeout))
+	}
+	if cfg.PingInterval > 0 {
+		natsOpts = append(natsOpts, nats.PingInterval(cfg.PingInterval))
+	}
+	if cfg.MaxReconnects != nil {
+		natsOpts = append(natsOpts, nats.MaxReconnects(*cfg.MaxReconnects))
+	}
 	if cfg.User != "" {
 		natsOpts = append(natsOpts, nats.UserInfo(cfg.User, cfg.Password))
 	}
@@ -212,12 +221,16 @@ func (c *Client) drainAndClose() error {
 		return nil
 	}
 
+	timeout := c.conn.Opts.DrainTimeout
+	if timeout <= 0 {
+		timeout = defaultDrainTimeout
+	}
 	select {
 	case <-c.closed:
 		return nil
-	case <-time.After(defaultDrainTimeout):
+	case <-time.After(timeout):
 		c.conn.Close()
-		return fmt.Errorf("nats: drain timed out after %s", defaultDrainTimeout)
+		return fmt.Errorf("nats: drain timed out after %s", timeout)
 	}
 }
 

@@ -30,6 +30,7 @@ const (
 // 时可直接用 client.R()/client.Client 访问。
 type Client struct {
 	omitRequestBody, omitResponseBody bool
+	omitURL                           bool
 	*resty.Client
 
 	logger  glog.Logger
@@ -44,6 +45,10 @@ type Client struct {
 
 // Option 定制 Client 的构造行为。
 type Option func(*Client)
+
+// WithoutURLLog 省略默认日志的完整 URL 和查询串，并禁用可能带原始 URL 的 Resty 内部日志。
+// 不更改实际请求、返回错误或自定义中间件。
+func WithoutURLLog() Option { return func(c *Client) { c.omitURL = true } }
 
 // WithoutRequestBodyLog 关闭默认日志的请求体字段，不影响 URL 和查询参数。
 func WithoutRequestBodyLog() Option { return func(c *Client) { c.omitRequestBody = true } }
@@ -202,7 +207,11 @@ func (c *Client) applyConfig(cfg *protocol.HttpClientConfig) {
 	c.SetResponseBodyLimit(cfg.MaxResponseBytes)
 
 	// 底层 resty 内部 Debugf/Errorf 走 adapter（仅作为底层日志桥接，业务日志直接用 c.logger）。
-	c.SetLogger(newGlogAdapter(c.logger))
+	if c.omitURL {
+		c.SetLogger(silentRestyLogger{})
+	} else {
+		c.SetLogger(newGlogAdapter(c.logger))
+	}
 	c.SetDebug(false)
 }
 
@@ -227,6 +236,7 @@ func (c *Client) installMiddlewares() {
 
 	// 日志 response middleware：字段集对齐 ghttp。
 	m := newLoggingMiddleware(c.logger, c.service, logLevelOf(c.cfg))
+	m.omitURL = c.omitURL
 	m.omitRequestBody, m.omitResponseBody = c.omitRequestBody, c.omitResponseBody
 	c.AddResponseMiddleware(m.handle)
 	for _, mw := range c.extraResponseMiddlewares {
