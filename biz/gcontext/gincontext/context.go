@@ -5,6 +5,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/morehao/golib/biz/gcontext"
+	"github.com/morehao/golib/gutil"
 )
 
 // 本文件的 getter 供 controller / middleware 读取 gin Keys。service 不读 gin ctx：
@@ -92,6 +93,17 @@ func GetDeptID(ctx *gin.Context) uint {
 // GetDeptIDString 返回部门 ID 的字符串形式。
 func GetDeptIDString(ctx *gin.Context) string {
 	return ctx.GetString(gcontext.KeyDeptID)
+}
+
+// SetRequestID 同步 Gin Keys 与标准请求上下文。由中间件决定是否回写响应头。
+func SetRequestID(ctx *gin.Context, id string) {
+	if ctx == nil {
+		return
+	}
+	ctx.Set(gcontext.KeyRequestID, id)
+	if ctx.Request != nil {
+		ctx.Request = ctx.Request.WithContext(gutil.WithRequestID(ctx.Request.Context(), id))
+	}
 }
 
 // GetRequestID 返回访问日志中间件写入的 requestID（未写入时为空串）。

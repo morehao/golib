@@ -170,7 +170,7 @@ func AccessLog(opts ...AccessLogOption) gin.HandlerFunc {
 
 	return func(ctx *gin.Context) {
 		requestID := getRequestId(ctx)
-		ctx.Set(gcontext.KeyRequestID, requestID)
+		gincontext.SetRequestID(ctx, requestID)
 		ctx.Writer.Header().Set(gconstant.HeaderRequestID, requestID)
 
 		// Inject trace fields as plain gconstant keys into the request context so the

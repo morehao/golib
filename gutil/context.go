@@ -11,6 +11,11 @@ func NilCtx(ctx context.Context) bool {
 	return ctx == nil
 }
 
+// WithRequestID 写入 glog 和 gtrace 共用的请求 ID，调用方负责生成或校验 ID。
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, gconstant.KeyAppRequestID, id)
+}
+
 // GetRequestID 从 context 读取 app.request.id，未设置时返回空串。
 func GetRequestID(ctx context.Context) string {
 	requestIdVal := ctx.Value(gconstant.KeyAppRequestID)

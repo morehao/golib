@@ -133,3 +133,17 @@ func TestHealthCheckDefaultTimeout(t *testing.T) {
 	})
 	assert.NoError(t, hcErr)
 }
+
+func TestConnectionOptions(t *testing.T) {
+	initTestLogger(t)
+	defer func() { _ = glog.Close() }()
+	url := requireNATS(t)
+	for _, limit := range []int{-1, 0, 4} {
+		c, err := New(&Config{Service: "options", URL: url, PingInterval: 20 * time.Second, DrainTimeout: 3 * time.Second, MaxReconnects: &limit})
+		require.NoError(t, err)
+		assert.Equal(t, 3*time.Second, c.Conn().Opts.DrainTimeout)
+		assert.Equal(t, limit, c.Conn().Opts.MaxReconnect)
+		assert.Equal(t, 20*time.Second, c.Conn().Opts.PingInterval)
+		require.NoError(t, c.Close())
+	}
+}
