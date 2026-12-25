@@ -111,6 +111,7 @@ go lifecycle.RunHTTPServer(srv, lifecycle.WithListener(ln))
 ```
 
 `RunHTTPServer` 返回时 HTTP server 已确定关闭（Shutdown 完成或监听出错）。
+退出编排会等待运行中的 `RunHTTPServer` 完成 Shutdown 后再退出进程，所以上面的 goroutine 用法（配合 `lc.Wait()`）同样保证先 Shutdown 再退出；把它注册为 actor（`AddActor`）也一样。
 
 > 注意：不要再把同一个 `srv` 注册为 `OrderServer` 的 closer（`AddCloser`/`AddCloseFunc`），否则会与内部的 `Shutdown` 编排重复关闭。
 
