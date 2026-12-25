@@ -75,6 +75,12 @@ type LifeCycle struct {
 
 	mu      sync.Mutex
 	started bool
+	// shuttingDown 表示退出编排已开始：此后再登记的 HTTP waiter 不再等待，
+	// 避免与 httpWG.Wait 产生 Add/Wait 竞态（此时 Done() 已关闭，server 会自行 Shutdown）。
+	shuttingDown bool
+	// httpWG 跟踪正在运行的 RunHTTPServer（goroutine 用法）：退出编排会等它们
+	// Shutdown 完成后再继续收尾，效果等价于 actor 的 waitActors。
+	httpWG sync.WaitGroup
 
 	exitTimeout time.Duration
 	httpTimeout time.Duration
@@ -141,11 +147,15 @@ func (l *LifeCycle) HTTPTimeout() time.Duration {
 
 // Context 返回广播退出信号的 context，后台任务 / 消费者应监听其 Done()。
 // 返回的是内部 context 的派生副本：外部调用方无法取消它，只能监听退出信号。
+// 任何退出触发源（信号、Exit()、actor 出错）都会取消它。
 func (l *LifeCycle) Context() context.Context {
 	return l.childCtx
 }
 
 // Done 返回退出通知 channel，触发退出后关闭。
+// 与 Context() 是同一份退出广播的两个视图：任何退出触发源（信号、Exit()、
+// actor 出错）都会关闭它，只监听 Done() 的消费者与监听 Context().Done() 的
+// 消费者在同一时刻被唤醒。
 func (l *LifeCycle) Done() <-chan struct{} {
 	return l.chExit
 }
@@ -188,6 +198,13 @@ func (l *LifeCycle) AddActor(name string, run func(ctx context.Context) error, c
 // Exit 主动触发退出。重复调用安全。
 // 触发后立即关闭 Done() 并取消 Context()，后台任务 / 消费者可据此协作停止。
 func (l *LifeCycle) Exit() {
+	l.broadcastExit()
+}
+
+// broadcastExit 广播退出：关闭 Done() 并取消 Context()，两者是同一份广播的两个视图。
+// Exit() 与退出编排（信号 / actor 出错触发的 shutdown）都走这里，保证任何
+// 触发源下只监听 Done() 的消费者也能被唤醒。重复调用安全。
+func (l *LifeCycle) broadcastExit() {
 	closeCh(l.chExit)
 	l.cancel()
 }
@@ -262,15 +279,27 @@ func (l *LifeCycle) exit() {
 	os.Exit(0)
 }
 
-// shutdown 执行退出编排主体：广播取消 → 停并等待 actor → 按 stage 收尾 → flush 日志。
+// shutdown 执行退出编排主体：广播退出 → 停并等待 actor → 按 stage 收尾 → flush 日志。
 // 不含 watchdog 与进程退出，便于测试复用。
 func (l *LifeCycle) shutdown() {
-	// 广播退出信号，后台任务 / 消费者协作停止
-	l.cancel()
+	// 标记退出编排已开始：之后再调用 RunHTTPServer 的实例不再登记等待
+	// （Done() 已关闭，它会立即自行 Shutdown）。
+	l.mu.Lock()
+	l.shuttingDown = true
+	l.mu.Unlock()
+
+	// 广播退出信号，后台任务 / 消费者协作停止。
+	// 必须同时关闭 Done() 并取消 Context()：无论触发源是信号、Exit() 还是
+	// actor 出错，只等 Done() 的消费者（如 RunHTTPServer）都要能醒过来。
+	l.broadcastExit()
 
 	// 并发调用所有 actor 的 cancel，并等待其 run 真正收尾完成
 	l.stopActors()
 	l.waitActors()
+
+	// 等待 goroutine 用法的 RunHTTPServer 完成 Shutdown：它们不是 actor，
+	// waitActors 覆盖不到，不等的话 os.Exit(0) 会把在途请求掐断。
+	l.httpWG.Wait()
 
 	// 按 stage 顺序执行收尾
 	if done := l.closers.run(); done != nil {
@@ -280,6 +309,24 @@ func (l *LifeCycle) shutdown() {
 	if err := glog.Close(); err != nil {
 		glog.Warnf(context.Background(), "lifecycle: close glog: %v", err)
 	}
+}
+
+// trackHTTPServer 登记一个正在运行的 RunHTTPServer（goroutine 用法），返回的
+// done 必须在 RunHTTPServer 返回（Shutdown 完成）后调用。
+// shutdown 广播退出后会等待所有已登记的实例全部 Shutdown 完成，使 goroutine
+// 用法与 actor 用法（waitActors）一样先 Shutdown 再退出。
+//
+// 退出编排已开始时不再登记（返回 no-op）：此时 Done() 已关闭，RunHTTPServer
+// 会立即走 Shutdown，不存在还需要等的窗口。
+func (l *LifeCycle) trackHTTPServer() func() {
+	l.mu.Lock()
+	if l.shuttingDown {
+		l.mu.Unlock()
+		return func() {}
+	}
+	l.httpWG.Add(1)
+	l.mu.Unlock()
+	return l.httpWG.Done
 }
 
 // signals 返回当前监听信号。

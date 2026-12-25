@@ -98,12 +98,14 @@ Wait() 阻塞
       （timeout <= 0 表示不限时，不启用 watchdog）
    │
    ▼
-1. cancel() 广播 context —— 后台任务 / 消费者协作停止
+1. 广播退出：关闭 Done() 并 cancel() 取消 context —— 后台任务 / 消费者协作停止
+   （信号、Exit()、actor 出错，任何触发源都走同一份广播）
 2. 并发调用所有 actor.Cancel()
 3. 等待所有 actor 的 run 真正退出（收尾逻辑执行完毕，受 watchdog 兜底）
-4. 按 order 升序执行 Closer 集合（先 HTTP 再资源）
-5. glog 日志刷盘（若已初始化）
-6. 收尾完成 → os.Exit(0)
+4. 等待 goroutine 用法的 RunHTTPServer 完成 Shutdown（它们不是 actor，同样先 Shutdown 再退出）
+5. 按 order 升序执行 Closer 集合（先 HTTP 再资源）
+6. glog 日志刷盘（若已初始化）
+7. 收尾完成 → os.Exit(0)
 ```
 
 ## HTTP 优雅收尾

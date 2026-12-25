@@ -52,6 +52,8 @@ func WithListener(ln net.Listener) HTTPOption {
 //
 // 返回时机为 HTTP server 已确定关闭（Shutdown 完成）或监听退出出错；因此应放在
 // goroutine 中调用，配合主流程 lc.Wait() 阻塞，阻塞结束即代表 HTTP 已安全下线。
+// 退出编排会等待所有运行中的 RunHTTPServer 完成 Shutdown 后才继续（与 actor 用法
+// 的 waitActors 等价），所以 goroutine 用法同样保证先 Shutdown 再退出进程。
 func RunHTTPServer(srv *http.Server, opts ...HTTPOption) error {
 	h := &httpServerHandler{lc: Default()}
 	for _, opt := range opts {
@@ -63,6 +65,9 @@ func RunHTTPServer(srv *http.Server, opts ...HTTPOption) error {
 	if timeout <= 0 {
 		timeout = lc.HTTPTimeout()
 	}
+
+	// 登记为退出编排要等待的 HTTP server（goroutine 用法），返回后注销。
+	defer lc.trackHTTPServer()()
 
 	serve := srv.ListenAndServe
 	if h.listener != nil {
