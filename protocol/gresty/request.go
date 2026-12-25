@@ -206,7 +206,9 @@ func (c *Client) prepareRequest(req *resty.Request, method string, opt *protocol
 		}
 		req.SetBody(body)
 		// 把序列化后的 bytes 放进 ctx，供日志中间件使用（而非 req.Body 原始 any）。
-		*ctx = withSerializedBody(*ctx, body)
+		if !c.omitRequestBody {
+			*ctx = withSerializedBody(*ctx, body)
+		}
 		req.SetContext(*ctx)
 	default:
 		return fmt.Errorf("unsupported http method: %s", method)

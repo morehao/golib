@@ -29,6 +29,7 @@ const (
 // 内嵌 *resty.Client 作为底层逃生口：需要 resty 特有能力（SSE、multipart、链路追踪等）
 // 时可直接用 client.R()/client.Client 访问。
 type Client struct {
+	omitRequestBody, omitResponseBody bool
 	*resty.Client
 
 	logger  glog.Logger
@@ -43,6 +44,12 @@ type Client struct {
 
 // Option 定制 Client 的构造行为。
 type Option func(*Client)
+
+// WithoutRequestBodyLog 关闭默认日志的请求体字段，不影响 URL 和查询参数。
+func WithoutRequestBodyLog() Option { return func(c *Client) { c.omitRequestBody = true } }
+
+// WithoutResponseBodyLog 关闭默认日志的响应体和解码后的错误对象，保留状态码。
+func WithoutResponseBodyLog() Option { return func(c *Client) { c.omitResponseBody = true } }
 
 // WithLogger 指定日志器，优先级高于 WithLogConfig。
 func WithLogger(l glog.Logger) Option {
@@ -219,7 +226,9 @@ func (c *Client) installMiddlewares() {
 	}
 
 	// 日志 response middleware：字段集对齐 ghttp。
-	c.AddResponseMiddleware(newLoggingMiddleware(c.logger, c.service, logLevelOf(c.cfg)).handle)
+	m := newLoggingMiddleware(c.logger, c.service, logLevelOf(c.cfg))
+	m.omitRequestBody, m.omitResponseBody = c.omitRequestBody, c.omitResponseBody
+	c.AddResponseMiddleware(m.handle)
 	for _, mw := range c.extraResponseMiddlewares {
 		c.AddResponseMiddleware(mw)
 	}

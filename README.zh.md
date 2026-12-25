@@ -66,7 +66,7 @@ go get github.com/morehao/golib
 - **gcontext**: 上下文工具，包含请求 ID、用户 ID、租户 ID 等上下文键值定义和格式化，以及显式的**租户作用域**（`CurrentScope`/`ExplicitScope`/`AllScope`）与唯一翻译点 `TenantScopeFilter`
 - **gobject**: 通用业务对象，包含用户认证信息（UserClaims）、操作者信息（OperatorBaseInfo）、分页查询（PageQuery）
 - **gconstant**: 业务常量定义，包含错误码（100000 系列）、API 版本等
-- **gserver**: Gin 服务器相关。`RouterGroups` 是唯一的顶层路由分组工厂（路径 `/v1/{app}`），自动挂载 otelgin 与访问日志中间件；业务模块通过 `Register(group, ...)` 注册路由。路由风格规范见 [docs/router-style.md](docs/router-style.md)
+- **gserver**: Gin 服务器相关。`RouterGroups` 是唯一的顶层路由分组工厂（路径 `/v1/{app}`），默认挂载 Trace 和访问日志，可用 `ginserver.WithoutAccessLog()` 单独关闭访问日志；业务模块通过 `Register(group, ...)` 注册路由。路由风格规范见 [docs/router-style.md](docs/router-style.md)
 - **gmiddleware**: Gin 中间件，包含 JWT 认证、CORS、访问日志、Token 黑名单
 - **gtest**: 可复用测试工具包（贴合 Go 主流）：环境来源、每用例独立库、HTTP/gin 助手、声明式 storage 契约套件。见 [gtest/README.md](gtest/README.md)
 
@@ -181,7 +181,7 @@ go get github.com/morehao/golib
 
 ### 子组件
 - **dbgorm**: MySQL/PostgreSQL/SQLite 数据库客户端，基于 GORM 封装
-- **gormdao**: 泛型 DAO，封装基于泛型实体的基础增删改查、软删除过滤、事务绑定与通用查询条件（原名 `genericdao`）
+- **gormdao**: 泛型 DAO，封装基于泛型实体的基础增删改查、软删除过滤、事务绑定与通用查询条件（原名 `genericdao`）。`gormdao.WithoutErrorSnapshot()` 省略插入、更新失败时附加的数据快照，保留底层数据库错误，仍需单独控制 SQL 日志
 - **gormplugin**: GORM 多租户插件：对 SELECT/UPDATE/DELETE 注入作用域条件，用三态 `Resolver`（未声明／全租户／按值）解析作用域，并支持 fail-closed 的 `MissingScope` 钩子
 - **dbredis**: Redis 客户端，基于 go-redis 封装
 - **dbes**: Elasticsearch 客户端，基于官方客户端封装
@@ -446,7 +446,7 @@ err = elector.Run(ctx, distlock.Callbacks{
 
 ### 子组件
 - **ghttp**: 增强的 HTTP 客户端，支持结构体映射、连接池、智能重试等功能
-- **gresty**: 基于 Resty 的 HTTP 客户端封装，支持 SSE（Server-Sent Events）
+- **gresty**: 基于 Resty 的 HTTP 客户端封装，支持 SSE（Server-Sent Events）。`gresty.WithoutRequestBodyLog()` 和 `gresty.WithoutResponseBodyLog()` 分别关闭默认日志的请求体、响应体。URL 与查询参数仍会记录，请勿在其中携带密钥
 
 ### 特性
 - 支持结构体自动映射

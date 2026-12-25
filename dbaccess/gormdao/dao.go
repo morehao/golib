@@ -49,6 +49,7 @@ type Dao[T Entity, L ~[]T, ID IDType] struct {
 	TableName    string
 	daoName      string
 	isSoftDelete bool
+	omitSnapshot bool
 }
 
 func NewDao[T Entity, L ~[]T, ID IDType](tableName string, daoName string, getDB DBGetter, opts ...Option) *Dao[T, L, ID] {
@@ -61,6 +62,7 @@ func NewDao[T Entity, L ~[]T, ID IDType](tableName string, daoName string, getDB
 		TableName:    tableName,
 		daoName:      daoName,
 		isSoftDelete: cfg.isSoftDelete,
+		omitSnapshot: cfg.omitSnapshot,
 	}
 }
 
@@ -71,6 +73,7 @@ func (d *Dao[T, L, ID]) WithTx(tx *gorm.DB) *Dao[T, L, ID] {
 		TableName:    d.TableName,
 		daoName:      d.daoName,
 		isSoftDelete: d.isSoftDelete,
+		omitSnapshot: d.omitSnapshot,
 	}
 }
 
@@ -92,6 +95,9 @@ func (d *Dao[T, L, ID]) deletedScope(db *gorm.DB, cond Cond) *gorm.DB {
 func (d *Dao[T, L, ID]) Insert(ctx context.Context, entity *T) error {
 	db := d.DB(ctx).Table(d.TableName)
 	if err := db.Create(entity).Error; err != nil {
+		if d.omitSnapshot {
+			return getDBError(gconstant.DBInsertErr).Wrapf(err, "[%s] Insert fail", d.daoName)
+		}
 		return getDBError(gconstant.DBInsertErr).Wrapf(err, "[%s] Insert fail, entity:%s", d.daoName, gutil.ToJsonString(entity))
 	}
 	return nil
@@ -105,6 +111,9 @@ func (d *Dao[T, L, ID]) BatchInsert(ctx context.Context, entityList L) error {
 
 	db := d.DB(ctx).Table(d.TableName)
 	if err := db.Create(entityList).Error; err != nil {
+		if d.omitSnapshot {
+			return getDBError(gconstant.DBInsertErr).Wrapf(err, "[%s] BatchInsert fail", d.daoName)
+		}
 		return getDBError(gconstant.DBInsertErr).Wrapf(err, "[%s] BatchInsert fail, entityList:%s", d.daoName, gutil.ToJsonString(entityList))
 	}
 	return nil
@@ -115,6 +124,9 @@ func (d *Dao[T, L, ID]) BatchInsert(ctx context.Context, entityList L) error {
 func (d *Dao[T, L, ID]) UpdateByID(ctx context.Context, id ID, entity *T) error {
 	db := d.DB(ctx).Model(new(T)).Table(d.TableName)
 	if err := db.Where("id = ?", id).Updates(entity).Error; err != nil {
+		if d.omitSnapshot {
+			return getDBError(gconstant.DBUpdateErr).Wrapf(err, "[%s] UpdateByID fail", d.daoName)
+		}
 		return getDBError(gconstant.DBUpdateErr).Wrapf(err, "[%s] UpdateByID fail, id:%v entity:%s", d.daoName, id, gutil.ToJsonString(entity))
 	}
 	return nil
@@ -124,6 +136,9 @@ func (d *Dao[T, L, ID]) UpdateByID(ctx context.Context, id ID, entity *T) error 
 func (d *Dao[T, L, ID]) UpdateMap(ctx context.Context, id ID, updateMap map[string]any) error {
 	db := d.DB(ctx).Model(new(T)).Table(d.TableName)
 	if err := db.Where("id = ?", id).Updates(updateMap).Error; err != nil {
+		if d.omitSnapshot {
+			return getDBError(gconstant.DBUpdateErr).Wrapf(err, "[%s] UpdateMap fail", d.daoName)
+		}
 		return getDBError(gconstant.DBUpdateErr).Wrapf(err, "[%s] UpdateMap fail, id:%v, updateMap:%s", d.daoName, id, gutil.ToJsonString(updateMap))
 	}
 	return nil
