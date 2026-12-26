@@ -9,7 +9,7 @@ Go 消息队列访问层的统一「**操作日志封装**」。提供 NATS、Ro
 
 - **顶层 `mqaccess`**：跨引擎真一致的部分——公共 Option（`WithLogConfig` / `WithCallerSkip`）、
   日志「**记录层**」（`Logger` / `Record`）、trace/request_id 透传的三步走约定（`InjectTrace` / `ExtractTrace`）。
-- **`mqaccess/nats`**：NATS core 客户端（Publish/Subscribe），忠实暴露 NATS 语义。JetStream 请直接用官方 `nats.go/jetstream`。
+- **`mqaccess/nats`**：NATS core 客户端（Publish/Subscribe），忠实暴露 NATS 语义。应用自管 Stream 时可选用 `mqaccess/nats/jetstream` 初始化连接，传输使用官方 SDK。
 - **`mqaccess/rocketmq`**：RocketMQ 生产/消费者，忠实暴露 RocketMQ 语义（`SendResult` / `ConsumeResult`）。
 - **`mqaccess/rabbitmq`**：RabbitMQ 客户端（基于 `amqp091-go`），忠实暴露 exchange/queue 声明、`Delivery.Ack/Nack`、prefetch、publisher confirm 语义。
 
@@ -92,6 +92,24 @@ _ = c.HealthCheck(ctx)
 >
 > `Close` 是「排空后关闭」：先 `Drain` 并等待连接真正关闭（上限 30s，超时强制关闭并返回错误），
 > 重复调用是幂等的。
+
+#### JetStream 启动
+
+应用负责创建或更新 Stream 时，可导入 `jsaccess "github.com/morehao/golib/mqaccess/nats/jetstream"` 和官方 `github.com/nats-io/nats.go/jetstream`。
+
+```go
+client, js, err := jsaccess.OpenStream(ctx, cfg, jetstream.StreamConfig{
+    Name: "ORDERS", Subjects: []string{"orders.>"}, Storage: jetstream.FileStorage,
+})
+if err != nil {
+    return err
+}
+defer client.Close()
+_, err = js.Publish(ctx, "orders.created", data, jetstream.WithMsgID(eventID))
+return err
+```
+
+`OpenStream` 调用官方 `CreateOrUpdateStream`，已有流也会更新，必须传完整配置。建连和排空使用 NATS 配置的超时，ctx 控制 Stream 操作。初始化失败关闭本次连接，成功后调用方负责关闭。若流由部署端预建或应用没有管理权限，使用 `jetstream.New(client.Conn())`。两种方式均由调用方控制 Consumer、PubAck、去重和消息确认，SDK 调用不自动注入 trace 或记录消息。仅导入 core NATS 不会引入此子包。
 
 #### 自定义日志配置
 
