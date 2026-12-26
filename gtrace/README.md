@@ -112,6 +112,10 @@ golib/biz/gmiddleware/ginmiddleware/trace.go   # gin 追踪中间件（ginmiddle
 `otlptracegrpc` / `otlptracehttp` 默认使用 disable-on-error 包装器：后端不可用时
 首次 `ExportSpans` 失败后停止继续发送，避免持续报错，`Shutdown` 仍透传。
 
+需要在采集器恢复后自动继续导出时，HTTP 和 gRPC 均可设置 `Config.ContinueOnError = true`。
+此时保留官方 exporter 的错误返回与重试策略，后续批次仍会发送，不额外重放已经失败的批次。
+调用方应限制错误日志频率并避免记录采集端的原始响应。
+
 ## 最佳实践
 
 - 默认（Noop）即可用于开发/小规模场景；线上需要链路追踪时在启动早期调用 `otel.Init`

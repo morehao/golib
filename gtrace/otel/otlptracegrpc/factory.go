@@ -41,6 +41,9 @@ func NewExporterFactory(cfg Config) otel.ExporterFactory {
 			return nil, fmt.Errorf("create otlp grpc exporter failed: %w", createErr)
 		}
 
+		if cfg.ContinueOnError {
+			return exporter, nil
+		}
 		return exporterutil.NewDisableOnErrorExporter(exporter), nil
 	}
 }
