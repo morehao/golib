@@ -1,6 +1,6 @@
 # mqaccess
 
-Go 消息队列访问层的统一「**操作日志封装**」。提供 NATS、RocketMQ、RabbitMQ 三个引擎的便捷客户端，内置与
+Go 消息队列访问层的统一「**操作日志封装**」。提供 NATS、RocketMQ、RabbitMQ、Redis Streams 四个引擎的便捷客户端，内置与
 `dbaccess`（dbredis/dbgorm）一致的操作日志、trace/request_id 透传与连通性探测。
 
 ## 概述
@@ -12,6 +12,8 @@ Go 消息队列访问层的统一「**操作日志封装**」。提供 NATS、Ro
 - **`mqaccess/nats`**：NATS core 客户端（Publish/Subscribe），忠实暴露 NATS 语义。应用自管 Stream 时可选用 `mqaccess/nats/jetstream` 初始化连接，传输使用官方 SDK。
 - **`mqaccess/rocketmq`**：RocketMQ 生产/消费者，忠实暴露 RocketMQ 语义（`SendResult` / `ConsumeResult`）。
 - **`mqaccess/rabbitmq`**：RabbitMQ 客户端（基于 `amqp091-go`），忠实暴露 exchange/queue 声明、`Delivery.Ack/Nack`、prefetch、publisher confirm 语义。
+
+- **`mqaccess/redisstream`**：复用 go-redis 客户端，记录 XADD 和 XREADGROUP，支持逐条恢复链路。
 
 > **为什么不抽统一的 Producer/Consumer 接口？** gorm 的多引擎是借 `gorm.Dialector` 统一抽象、storage 是借
 > S3 协议统一；消息队列**没有这种上游统一接口**。硬抽一个 `Producer/Consumer` 只会抽出「最小公约数」，
@@ -267,6 +269,75 @@ c, err := rabbitmq.New(cfg, mqaccess.WithLogConfig(customLogCfg), mqaccess.WithC
 
 ---
 
+## 4. Redis Streams（`mqaccess/redisstream`）
+
+导入 `github.com/morehao/golib/mqaccess/redisstream` 和 `github.com/redis/go-redis/v9`。
+传入已有的 `*redis.Client`（可来自 `dbredis.New`），由调用方负责关闭。
+`New` 不发起网络请求，支持公共日志选项。阻塞读取时会占用连接，消费者较多时可单独建池。
+若客户端已安装 dbredis 日志钩子，命令日志和 MQ 日志会分别记录，注意命令日志中的消息内容。
+
+```go
+mq, err := redisstream.New(rdb, &redisstream.Config{Service: "order-service"})
+if err != nil { return err }
+if err := mq.HealthCheck(ctx); err != nil { return err }
+
+// 初始化时一次性建组，从最早保留的消息开始读。已有组可跳过这一步。
+err = mq.Conn().XGroupCreateMkStream(ctx, "orders", "billing", "0").Err()
+if err != nil && !redis.HasErrorPrefix(err, "BUSYGROUP") { return err }
+
+_, err = mq.XAddWithTrace(ctx, &redis.XAddArgs{
+    Stream: "orders", Values: map[string]any{"order_id": 123456},
+})
+if err != nil { return err }
+```
+
+普通 `XAdd` 原样转发 Values。`XAddWithTrace` 接受非空 `map[string]any`，复制后注入
+`_mq.traceparent`、`_mq.tracestate` 和 `_mq.request_id`（按上下文提供的字段写入）。
+业务键以 `_mq.` 开头时返回错误。使用按内容去重的 IDMPAUTO 时，链路字段也参与去重，需留意重试时的变化。
+
+每个实例使用独立的 consumer 名称。下面读取一批消息，业务处理函数 `handle` 应保证幂等。
+每条消息都从同一个父上下文恢复链路，成功后手动确认。
+
+```go
+process := func(msg redis.XMessage) error {
+    msgCtx := redisstream.ExtractTrace(ctx, msg)
+    if err := handle(msgCtx, msg); err != nil { return err }
+    return mq.Conn().XAck(msgCtx, "orders", "billing", msg.ID).Err()
+}
+batch, err := mq.XReadGroup(ctx, &redis.XReadGroupArgs{
+    Group: "billing", Consumer: consumer, Streams: []string{"orders", ">"},
+    Count: 10, Block: 5 * time.Second,
+})
+if errors.Is(err, redis.Nil) { return nil } // 本轮无消息
+if err != nil { return err }
+for _, stream := range batch {
+    for _, msg := range stream.Messages {
+        if err := process(msg); err != nil { return err }
+    }
+}
+```
+
+`>` 只读取新消息。定期用原生 `XAutoClaim`（Redis 6.2+）接管超时未确认的消息，
+即使某页为空也按游标继续。按业务最长处理时间设置 MinIdle，避免过早接管。
+
+```go
+for cursor := "0-0"; ; {
+    msgs, next, err := mq.Conn().XAutoClaim(ctx, &redis.XAutoClaimArgs{
+        Stream: "orders", Group: "billing", Consumer: consumer,
+        MinIdle: 5 * time.Minute, Start: cursor, Count: 100,
+    }).Result()
+    if err != nil { return err }
+    for _, msg := range msgs {
+        if err := process(msg); err != nil { return err }
+    }
+    if next == "0-0" { break }
+    cursor = next
+}
+```
+
+确认不会删除 Stream 条目。按吞吐量和各消费组最大积压规划保留量，例如在 XAddArgs 中设置
+`MaxLen: 100000, Approx: true`。裁剪可能删除尚未处理的消息，需监控消费滞后和 Pending。
+
 ## 自动日志记录
 
 每次发布 / 消费都会打一条结构化日志（成功 `debug`，失败 `error`），落 `db.operation` 字段区分操作类型：
@@ -276,11 +347,12 @@ c, err := rabbitmq.New(cfg, mqaccess.WithLogConfig(customLogCfg), mqaccess.WithC
 | NATS | `publish` | ——（core 无 ack，不记消费日志） |
 | RocketMQ | `send` | `consume` |
 | RabbitMQ | `publish` | `consume` |
+| Redis Streams | `xadd` | `xreadgroup`（按批计时，含阻塞等待，空轮询跳过） |
 
 caller 校准到业务调用行：NATS 为 2 帧、RocketMQ 同步发送为 4 帧（按各自链路校准，可用
 `WithCallerSkip` 微调）。异步发送在回调里按**真实 broker 结果**记录；异步消费回调运行在引擎
 goroutine 上，caller 指向运行时，无法落到业务行。
-消费侧 `app.request.duration_ms` 记录的是 **handler 处理耗时**（不是 broker RTT）。NATS core 为
+RabbitMQ 和 RocketMQ 消费侧 `app.request.duration_ms` 记录的是 **handler 处理耗时**（不是 broker RTT）。NATS core 为
 至多一次投递、无 ack/nak 概念，消费日志无有效信息量，故**不记录**。典型字段：
 
 ```json
@@ -312,6 +384,7 @@ rocketmq.SetBrokerInternalLog(someGlogLogger)
 
 ## 健康检查说明
 
+- **Redis Streams**：`Client.HealthCheck(ctx)` 执行 PING。
 - **NATS**：`Client.HealthCheck` 用 `FlushWithContext` 探测；ctx 无 deadline 时本包补默认超时。
 - **RabbitMQ**：`Client.HealthCheck` 开一个临时 channel 探测；连接已关闭会直接报错。
 - **RocketMQ**：本包**不提供** `HealthCheck`（避免臆造）。需要探测请用官方 `admin.NewAdmin` +
@@ -333,6 +406,6 @@ rocketmq.SetBrokerInternalLog(someGlogLogger)
 - 生产端：`PublishWithTrace` / `SendSyncWithTrace` / `SendAsyncWithTrace` 会把 ctx 的
   `traceparent`/`tracestate` + `request_id` 写进消息（NATS header / RocketMQ properties / RabbitMQ `amqp.Table` headers）。
 - 消费端：`Subscribe` / 消费回调会先还原 trace/request_id 到 ctx，业务日志（glog）自动带上 `trace.id`。
-- carrier 的底层容器三引擎各不相同（NATS `map[string][]string`、RocketMQ `map[string]string`、
-  RabbitMQ `map[string]interface{}`），trace 适配器各写各的；共享的是「注入→透传→还原 + InjectTraceFields」
+- carrier 的底层容器各引擎各不相同（NATS `map[string][]string`、RocketMQ `map[string]string`、
+  RabbitMQ `map[string]interface{}`、Redis Streams 消息的 `_mq.*` 字段），trace 适配器各写各的；共享的是「注入→透传→还原 + InjectTraceFields」
   三步约定（顶层 `mqaccess/trace.go`）。
