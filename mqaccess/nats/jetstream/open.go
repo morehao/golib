@@ -17,6 +17,9 @@ import (
 // when the deployment owns stream configuration. The caller closes the returned
 // client. Connection and drain timeouts come from cfg; ctx bounds stream setup.
 func OpenStream(ctx context.Context, cfg *nats.Config, stream js.StreamConfig, opts ...mqaccess.Option) (*nats.Client, js.JetStream, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}

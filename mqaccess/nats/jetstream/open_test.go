@@ -21,7 +21,7 @@ func TestOpenStreamRejected(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, c)
 	require.Nil(t, h)
-	_, _, err = OpenStream(context.Background(), nil, js.StreamConfig{})
+	_, _, err = OpenStream(nil, nil, js.StreamConfig{})
 	require.Error(t, err)
 }
 

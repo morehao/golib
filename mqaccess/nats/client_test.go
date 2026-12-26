@@ -167,12 +167,15 @@ func TestPublishCallerCalibrated(t *testing.T) {
 	require.NoError(t, err)
 
 	anchorLine := publishBusinessLine(t, client, "mqaccess.test.calib."+randSuffix(t))
+	_, _, traceLine, _ := runtime.Caller(0)
+	require.NoError(t, client.PublishWithTrace(context.Background(), "mqaccess.test.trace."+randSuffix(t), nil, nil))
 	require.NoError(t, client.Close())
 	require.NoError(t, client.logger.Underlying().Close())
 
 	lines := callerLines(t, readCalibLog(t, dir))
 	require.NotEmpty(t, lines)
 	assert.Contains(t, lines, anchorLine, "caller 应指向业务调用 Publish 的那一行")
+	assert.Contains(t, lines, traceLine+1)
 }
 
 // publishBusinessLine 返回调用 Publish 的那一行行号。
@@ -181,4 +184,54 @@ func publishBusinessLine(t *testing.T, c *Client, subject string) int {
 	_, _, line, _ := runtime.Caller(0)
 	require.NoError(t, c.Publish(context.Background(), subject, []byte("x"), nil))
 	return line + 1
+}
+
+func TestServerAddress(t *testing.T) {
+	assert.Equal(t, "a:4222,b:4222,[::1]:4222", serverAddress("nats://user:password@a:4222, token@b:4222, wss://[::1]:4222/path?key=secret"))
+	for _, addr := range []string{"nats://user:secret@127.0.0.1:1", "nats://user:secret@localhost:bad"} {
+		_, err := New(&Config{Service: "redaction", URL: addr})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "secret")
+	}
+}
+
+func TestPublishWithTraceSharedHeaders(t *testing.T) {
+	cfg := &Config{Service: "shared", URL: requireNATS(t), ConnectTimeout: time.Second}
+	c, err := New(cfg)
+	require.NoError(t, err)
+	defer c.Close()
+	cfg.ConnectTimeout = time.Nanosecond
+	require.NoError(t, c.HealthCheck(context.Background()))
+	headers := map[string][]string{"custom": {"value"}}
+	subject := "mqaccess.test.shared." + randSuffix(t)
+	done := make(chan error, 8)
+	for i := range cap(done) {
+		go func() {
+			ctx := context.WithValue(context.Background(), gconstant.KeyAppRequestID, strconv.Itoa(i))
+			done <- c.PublishWithTrace(ctx, subject, nil, headers)
+		}()
+	}
+	for range cap(done) {
+		assert.NoError(t, <-done)
+	}
+	assert.Equal(t, map[string][]string{"custom": {"value"}}, headers)
+}
+
+func TestCloseDrainTimeout(t *testing.T) {
+	c, err := New(&Config{Service: "timeout", URL: requireNATS(t), DrainTimeout: 50 * time.Millisecond})
+	require.NoError(t, err)
+	defer c.Close()
+	started, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	subject := "mqaccess.test.timeout." + randSuffix(t)
+	_, err = c.Subscribe(subject, func(context.Context, *nats.Msg) { close(started); <-release })
+	require.NoError(t, err)
+	require.NoError(t, c.Publish(context.Background(), subject, nil, nil))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("callback did not start")
+	}
+	require.ErrorIs(t, c.Close(), nats.ErrDrainTimeout)
+	require.ErrorIs(t, c.Close(), nats.ErrDrainTimeout)
 }

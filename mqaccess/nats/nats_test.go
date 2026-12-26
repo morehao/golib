@@ -39,7 +39,7 @@ func requireNATS(t *testing.T) string {
 	url := natsURL()
 	probe, err := New(&Config{Service: "probe", URL: url})
 	if err != nil {
-		t.Skipf("nats not available at %s: %v", url, err)
+		t.Skipf("nats not available at %s: %v", serverAddress(url), err)
 	}
 	if closeErr := probe.Close(); closeErr != nil {
 		t.Logf("failed to close probe client: %v", closeErr)
