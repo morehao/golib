@@ -9,6 +9,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,9 +27,9 @@ const defaultCallerSkip = 2
 
 // Client 是 NATS 客户端封装，内嵌底层 *nats.Conn 并附带记录层 Logger。
 type Client struct {
-	conn   *nats.Conn
-	logger *mqaccess.Logger
-	cfg    *Config
+	conn           *nats.Conn
+	logger         *mqaccess.Logger
+	connectTimeout time.Duration
 
 	// closed 在连接真正关闭后（Drain 完成或被关闭）被关闭，用于让 Close 等待排空结束。
 	closed chan struct{}
@@ -47,8 +50,9 @@ func New(cfg *Config, opts ...mqaccess.Option) (*Client, error) {
 		return nil, fmt.Errorf("nats: service name is empty")
 	}
 
+	address := serverAddress(cfg.URL)
 	options := mqaccess.ApplyOptions(opts...)
-	logger, err := mqaccess.NewLogger(cfg.Service, cfg.URL, options.LoggerConfig(),
+	logger, err := mqaccess.NewLogger(cfg.Service, address, options.LoggerConfig(),
 		mqaccess.ResolveCallerSkip(options.CallerSkip(), defaultCallerSkip))
 	if err != nil {
 		return nil, err
@@ -95,7 +99,12 @@ func New(cfg *Config, opts ...mqaccess.Option) (*Client, error) {
 
 	conn, err := nats.Connect(cfg.URL, natsOpts...)
 	if err != nil {
-		return nil, fmt.Errorf("nats: connect %s: %w", cfg.URL, err)
+		// URL 解析错误可能包含带凭据的原始输入。
+		var parseErr *url.Error
+		if errors.As(err, &parseErr) {
+			err = parseErr.Err
+		}
+		return nil, fmt.Errorf("nats: connect %s: %w", address, err)
 	}
 
 	// 探测：flush 一次确认服务端可达，避免建连成功但实际不可用。
@@ -107,11 +116,26 @@ func New(cfg *Config, opts ...mqaccess.Option) (*Client, error) {
 	}
 
 	return &Client{
-		conn:   conn,
-		logger: logger,
-		cfg:    cfg,
-		closed: closed,
+		conn:           conn,
+		logger:         logger,
+		connectTimeout: connectTimeout(cfg),
+		closed:         closed,
 	}, nil
+}
+
+// serverAddress 只保留节点地址，避免把认证信息、路径或查询参数写入日志。
+func serverAddress(raw string) string {
+	var hosts []string
+	for _, node := range strings.Split(raw, ",") {
+		node = strings.TrimSpace(node)
+		if !strings.Contains(node, "://") {
+			node = "nats://" + node
+		}
+		if u, err := url.Parse(node); err == nil && u.Host != "" {
+			hosts = append(hosts, u.Host)
+		}
+	}
+	return strings.Join(hosts, ",")
 }
 
 // Conn 暴露底层 *nats.Conn，便于业务使用 JetStream/Request 等本包未封装的能力。
@@ -126,14 +150,18 @@ func (c *Client) Publish(ctx context.Context, subject string, data []byte, heade
 		ctx = context.Background()
 	}
 	start := time.Now()
+	err := c.publish(subject, data, headers)
+	c.logger.Record(ctx, "publish", start, err, gconstant.KeyDbOperationContent, subject)
+	return err
+}
+
+func (c *Client) publish(subject string, data []byte, headers map[string][]string) error {
 	msg := &nats.Msg{
 		Subject: subject,
 		Header:  nats.Header(headers),
 		Data:    data,
 	}
-	err := c.conn.PublishMsg(msg)
-	c.logger.Record(ctx, "publish", start, err, gconstant.KeyDbOperationContent, subject)
-	return err
+	return c.conn.PublishMsg(msg)
 }
 
 // PublishWithTrace 是 Publish 的便利方法：先把 ctx 中的链路信息（traceparent/tracestate
@@ -142,11 +170,15 @@ func (c *Client) PublishWithTrace(ctx context.Context, subject string, data []by
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	headers = maps.Clone(headers)
 	if headers == nil {
 		headers = make(map[string][]string)
 	}
 	mqaccess.InjectTrace(ctx, natsHeaderCarrier(headers))
-	return c.Publish(ctx, subject, data, headers)
+	start := time.Now()
+	err := c.publish(subject, data, headers)
+	c.logger.Record(ctx, "publish", start, err, gconstant.KeyDbOperationContent, subject)
+	return err
 }
 
 // Subscribe 订阅 subject，每条消息回调前先还原链路 ctx。
@@ -177,7 +209,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	}
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, connectTimeout(c.cfg))
+		ctx, cancel = context.WithTimeout(ctx, c.connectTimeout)
 		defer cancel()
 	}
 	return c.conn.FlushWithContext(ctx)
@@ -203,6 +235,21 @@ func (c *Client) drainAndClose() error {
 	if c.conn.IsClosed() {
 		return nil
 	}
+	// nats.go 将排空和最终 Flush 的错误排在 ClosedHandler 之前异步通知。
+	// 仅在关闭时接管回调，保留原处理器，避免把历史 LastError 当作排空失败。
+	drainErr := make(chan error, 1)
+	previous := c.conn.ErrorHandler()
+	c.conn.SetErrorHandler(func(nc *nats.Conn, sub *nats.Subscription, err error) {
+		if sub == nil {
+			select {
+			case drainErr <- err:
+			default:
+			}
+		}
+		if previous != nil {
+			previous(nc, sub, err)
+		}
+	})
 	if err := c.conn.Drain(); err != nil {
 		// Drain 失败（重连中等）时直接关闭，避免连接悬空。
 		c.conn.Close()
@@ -224,10 +271,15 @@ func (c *Client) drainAndClose() error {
 	}
 	select {
 	case <-c.closed:
-		return nil
+		select {
+		case err := <-drainErr:
+			return fmt.Errorf("nats: drain: %w", err)
+		default:
+			return nil
+		}
 	case <-time.After(timeout):
 		c.conn.Close()
-		return fmt.Errorf("nats: drain timed out after %s", timeout)
+		return fmt.Errorf("nats: %w after %s", nats.ErrDrainTimeout, timeout)
 	}
 }
 

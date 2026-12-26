@@ -50,8 +50,6 @@ type Config struct {
 const (
 	// defaultConnectTimeout 是未显式配置 ConnectTimeout 时的建连超时。
 	defaultConnectTimeout = 5 * time.Second
-	// defaultName 是 Name 与 Service 都为空时的兜底客户端名（正常情况下 Service 已校验非空）。
-	defaultName = "golib-mqaccess-nats"
 	// defaultDrainTimeout 是 Close 等待 Drain 完成的上限，超时后强制关闭并返回错误。
 	defaultDrainTimeout = 30 * time.Second
 )
