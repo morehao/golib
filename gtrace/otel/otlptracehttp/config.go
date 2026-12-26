@@ -16,6 +16,9 @@ type Config struct {
 	Headers     map[string]string
 	Timeout     time.Duration
 	Compression string
+	// ContinueOnError keeps exporting subsequent batches after an export fails.
+	// The zero value preserves the original disable-on-first-error policy.
+	ContinueOnError bool
 }
 
 func DefaultConfig() Config {

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
+
 	"github.com/morehao/golib/gtrace/otel/internal/exporterutil"
 	"github.com/stretchr/testify/assert"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -58,4 +60,20 @@ func TestDisableOnErrorExporter(t *testing.T) {
 	err = exporter.ExportSpans(context.Background(), nil)
 	assert.Nil(t, err)
 	assert.Equal(t, 1, underlying.calls)
+}
+
+func TestFactoryExportPolicy(t *testing.T) {
+	for _, keep := range []bool{false, true} {
+		cfg := DefaultConfig()
+		cfg.Endpoint = "127.0.0.1:4317"
+		cfg.Insecure = true
+		cfg.ContinueOnError = keep
+		exporter, err := NewExporterFactory(cfg)(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, direct := exporter.(*otlptrace.Exporter)
+		assert.Equal(t, keep, direct)
+		assert.NoError(t, exporter.Shutdown(context.Background()))
+	}
 }
