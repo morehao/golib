@@ -106,9 +106,6 @@ func New(cfg *Config, opts ...mqaccess.Option) (*Client, error) {
 		return nil, fmt.Errorf("nats: flush after connect: %w", err)
 	}
 
-	// 本包只封装 core NATS（Publish/Subscribe）。JetStream（持久化、ack 语义）请
-	// 直接使用官方 nats.go/jetstream：本包通过 Conn() 暴露底层 *nats.Conn，可据此构造 JS 上下文。
-
 	return &Client{
 		conn:   conn,
 		logger: logger,
