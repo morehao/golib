@@ -18,7 +18,7 @@ func resetSingleton() {
 
 func TestSingleton_NotInitialized_Panics(t *testing.T) {
 	resetSingleton()
-	require.Panics(t, func() { Get() })
+	require.Panics(t, func() { Default() })
 }
 
 func TestSingleton_InitAndUse(t *testing.T) {
@@ -26,10 +26,10 @@ func TestSingleton_InitAndUse(t *testing.T) {
 	db := newTestDB(t)
 	Init(db, &mockStorage{}, "test-bucket")
 
-	fs := Get()
+	fs := Default()
 	require.NotNil(t, fs)
 
-	detail, err := UploadAndRecord(testCtx(), UploadAndRecordRequest{
+	detail, err := Upload(testCtx(), UploadRequest{
 		ContentHash: "singleton-hash",
 		Name:        "a.txt",
 		Size:        10,
@@ -38,7 +38,10 @@ func TestSingleton_InitAndUse(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "singleton-hash", detail.ContentHash)
 
-	found, hit, err := CheckExist(testCtx(), "singleton-hash")
+	got, err := Get(testCtx(), detail.ID)
+	require.NoError(t, err)
+	require.Equal(t, detail.ID, got.ID)
+	found, hit, err := FindByHash(testCtx(), "singleton-hash")
 	require.NoError(t, err)
 	require.True(t, hit)
 	require.Equal(t, "singleton-hash", found.ContentHash)
@@ -48,10 +51,10 @@ func TestSingleton_Init_Idempotent(t *testing.T) {
 	resetSingleton()
 	db := newTestDB(t)
 	Init(db, &mockStorage{}, "test-bucket")
-	fs1 := Get()
+	fs1 := Default()
 
 	Init(db, &mockStorage{}, "other-bucket")
-	fs2 := Get()
+	fs2 := Default()
 	require.Same(t, fs1, fs2)
 }
 

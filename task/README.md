@@ -536,7 +536,7 @@ CREATE TABLE `core_async_task` (
   `last_actor_id` varchar(64) NOT NULL DEFAULT '' COMMENT '最近触发者快照',
   `biz_type` varchar(64) NOT NULL DEFAULT '' COMMENT '业务类型',
   `biz_id` varchar(64) NOT NULL DEFAULT '' COMMENT '业务 ID',
-  `chain_id` varchar(36) NOT NULL DEFAULT '' COMMENT '任务链 ID（空=独立任务）',
+  `chain_id` varchar(36) COMMENT '任务链 ID（NULL=独立任务）',
   `step` int NOT NULL DEFAULT 0 COMMENT '步骤序号',
   `prev_step` int NOT NULL DEFAULT -1 COMMENT '前序步骤序号（-1=首步）',
   `generation` int NOT NULL DEFAULT 1 COMMENT '重放轮次',
@@ -617,7 +617,7 @@ CREATE TABLE "core_async_task" (
   "last_actor_id" varchar(64) NOT NULL DEFAULT '',
   "biz_type" varchar(64) NOT NULL DEFAULT '',
   "biz_id" varchar(64) NOT NULL DEFAULT '',
-  "chain_id" varchar(36) NOT NULL DEFAULT '',
+  "chain_id" varchar(36),
   "step" integer NOT NULL DEFAULT 0,
   "prev_step" integer NOT NULL DEFAULT -1,
   "generation" integer NOT NULL DEFAULT 1,
@@ -678,7 +678,7 @@ COMMENT ON COLUMN "core_async_task"."biz_type" IS '业务类型';
 
 COMMENT ON COLUMN "core_async_task"."biz_id" IS '业务 ID';
 
-COMMENT ON COLUMN "core_async_task"."chain_id" IS '任务链 ID（空=独立任务）';
+COMMENT ON COLUMN "core_async_task"."chain_id" IS '任务链 ID（NULL=独立任务）';
 
 COMMENT ON COLUMN "core_async_task"."step" IS '步骤序号';
 

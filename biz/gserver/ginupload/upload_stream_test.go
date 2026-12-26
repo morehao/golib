@@ -31,9 +31,9 @@ import (
 
 const streamTestBucket = "testbucket"
 
-// newLocalFileStore 用真实 local driver 建 FileStore，覆盖 mock 无法暴露的
+// newLocalStore 用真实 local driver 建 Store，覆盖 mock 无法暴露的
 // 暂存/提升/落盘链路。
-func newLocalFileStore(t *testing.T, dir string, opts ...filestore.StoreOption) *filestore.FileStore {
+func newLocalStore(t *testing.T, dir string, opts ...filestore.StoreOption) *filestore.Store {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open("sqlite://:memory:"), &gorm.Config{})
 	require.NoError(t, err)
@@ -74,7 +74,7 @@ func parseUploadResp(t *testing.T, w *httptest.ResponseRecorder) (code int, file
 // key 必须由服务端生成（files/ 前缀），客户端提供的 content_hash 不得进入 key，
 // 不同内容必须落到不同 key。
 func TestHandleUpload_ServerGeneratedKey(t *testing.T) {
-	fs := newLocalFileStore(t, t.TempDir())
+	fs := newLocalStore(t, t.TempDir())
 	router := setupRouter(fs)
 
 	seen := map[string]string{}
@@ -84,7 +84,7 @@ func TestHandleUpload_ServerGeneratedKey(t *testing.T) {
 		code, fileID, msg := parseUploadResp(t, w)
 		require.Equal(t, 0, code, "upload %q failed: %s", content, msg)
 
-		detail, err := fs.GetFile(testAppContext(), fileID)
+		detail, err := fs.Get(testAppContext(), fileID)
 		require.NoError(t, err)
 		require.True(t, strings.HasPrefix(detail.StorageURI, "file:///"+streamTestBucket+"/files/"),
 			"key 必须由服务端生成: %s", detail.StorageURI)
@@ -107,7 +107,7 @@ func TestHandleUpload_ServerGeneratedKey(t *testing.T) {
 // TestHandleUpload_FieldOrderIndependent 文件分片可能先于 content_hash 字段到达，
 // 流式解析必须与 multipart 字段顺序无关。
 func TestHandleUpload_FieldOrderIndependent(t *testing.T) {
-	fs := newLocalFileStore(t, t.TempDir())
+	fs := newLocalStore(t, t.TempDir())
 	router := setupRouter(fs)
 
 	body := &bytes.Buffer{}
@@ -127,7 +127,7 @@ func TestHandleUpload_FieldOrderIndependent(t *testing.T) {
 	code, fileID, msg := parseUploadResp(t, w)
 	require.Equal(t, 0, code, "msg=%s", msg)
 
-	detail, err := fs.GetFile(testAppContext(), fileID)
+	detail, err := fs.Get(testAppContext(), fileID)
 	require.NoError(t, err)
 	require.True(t, strings.HasPrefix(detail.StorageURI, "file:///"+streamTestBucket+"/files/"), detail.StorageURI)
 	require.EqualValues(t, len("hello"), detail.Size)
@@ -137,7 +137,7 @@ func TestHandleUpload_FieldOrderIndependent(t *testing.T) {
 // 必须拒绝，不能让错误内容以他人哈希登记（否则会污染去重表）。
 func TestHandleUpload_ContentHashMismatch(t *testing.T) {
 	dir := t.TempDir()
-	fs := newLocalFileStore(t, dir)
+	fs := newLocalStore(t, dir)
 	router := setupRouter(fs)
 
 	wrong := sha256Hex("expected-other-content")
@@ -152,7 +152,7 @@ func TestHandleUpload_ContentHashMismatch(t *testing.T) {
 // TestHandleUpload_ExceedsMaxBytes 超过配置上限的请求必须被拒绝。
 func TestHandleUpload_ExceedsMaxBytes(t *testing.T) {
 	dir := t.TempDir()
-	fs := newLocalFileStore(t, dir, filestore.WithMaxUploadBytes(1024))
+	fs := newLocalStore(t, dir, filestore.WithMaxUploadBytes(1024))
 	router := setupRouter(fs)
 
 	w := postForm(router, testAPIPrefix+"/files",
@@ -198,7 +198,7 @@ func streamingMultipartBody(boundary, contentHash string, size int64) io.Reader 
 // 48MB（超过 gin MaxMultipartMemory 默认 32MB，可暴露回退到 c.FormFile 的整包缓冲）
 // 的请求体经过完整链路后，堆增长必须远小于文件体积。
 func TestHandleUpload_LargeFileMemoryBounded(t *testing.T) {
-	fs := newLocalFileStore(t, t.TempDir())
+	fs := newLocalStore(t, t.TempDir())
 	router := setupRouter(fs)
 
 	const bodySize = 48 << 20
@@ -222,7 +222,7 @@ func TestHandleUpload_LargeFileMemoryBounded(t *testing.T) {
 	code, fileID, msg := parseUploadResp(t, w)
 	require.Equal(t, 0, code, "msg=%s", msg)
 
-	detail, err := fs.GetFile(testAppContext(), fileID)
+	detail, err := fs.Get(testAppContext(), fileID)
 	require.NoError(t, err)
 	require.EqualValues(t, bodySize, detail.Size, "落库大小应为实际写入字节数")
 
@@ -235,7 +235,7 @@ func TestHandleUpload_LargeFileMemoryBounded(t *testing.T) {
 
 // TestHandlePresignedPut_ExceedsMaxBytes 预签名直传同样受上传体积上限约束。
 func TestHandlePresignedPut_ExceedsMaxBytes(t *testing.T) {
-	fs := newLocalFileStore(t, t.TempDir(), filestore.WithMaxUploadBytes(1024))
+	fs := newLocalStore(t, t.TempDir(), filestore.WithMaxUploadBytes(1024))
 	router := setupPresignRouter(fs)
 
 	future := time.Now().UTC().Unix() + 3600
@@ -265,11 +265,11 @@ func putPresignedURL(t *testing.T, router *gin.Engine, rawURL string, body io.Re
 // TestMultipartDirectUpload_E2E 覆盖分片直传的完整链路：
 // init → 每片取预签名 URL → 直传分片 → complete → 合并结果等于各分片顺序拼接。
 //
-// 回归点：修复前 PresignUploadPartURL 忽略 part_number、预签名指向最终对象 key，
+// 回归点：修复前 PresignUploadPart 忽略 part_number、预签名指向最终对象 key，
 // 分片 PUT 会把整体写到最终 key，complete 必然报 "missing multipart part 1"。
 func TestMultipartDirectUpload_E2E(t *testing.T) {
 	dir := t.TempDir()
-	fs := newLocalFileStore(t, dir)
+	fs := newLocalStore(t, dir)
 	router := setupRouter(fs)
 
 	part1 := strings.Repeat("a", 5<<20) // 5MiB
@@ -290,11 +290,11 @@ func TestMultipartDirectUpload_E2E(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(initW.Body.Bytes(), &initResp))
 	require.Equal(t, 0, initResp.Code, initResp.Msg)
-	require.NotEmpty(t, initResp.Data.UploadID)
+	require.NotEmpty(t, initResp.Data.MultipartUploadID)
 	fileID := initResp.Data.FileID
 
 	// key 由服务端生成，客户端无法指定：从文件详情读取实际 key。
-	detail, err := fs.GetFile(testAppContext(), fileID)
+	detail, err := fs.Get(testAppContext(), fileID)
 	require.NoError(t, err)
 	_, _, key, err := storage.ParseURI(detail.StorageURI)
 	require.NoError(t, err)
@@ -368,7 +368,7 @@ func TestMultipartDirectUpload_E2E(t *testing.T) {
 // 错误的分片列表（缺片 / ETag 不符 / 逆序）不能产出对象。
 func TestMultipartDirectUpload_CompleteValidatesParts(t *testing.T) {
 	dir := t.TempDir()
-	fs := newLocalFileStore(t, dir)
+	fs := newLocalStore(t, dir)
 	router := setupRouter(fs)
 
 	initW := postJSON(router, testAPIPrefix+"/files/multipart", createMultipartRequest{
@@ -383,7 +383,7 @@ func TestMultipartDirectUpload_CompleteValidatesParts(t *testing.T) {
 	require.Equal(t, 0, initResp.Code, initResp.Msg)
 	fileID := initResp.Data.FileID
 	require.NotEmpty(t, fileID)
-	detail, err := fs.GetFile(testAppContext(), fileID)
+	detail, err := fs.Get(testAppContext(), fileID)
 	require.NoError(t, err)
 	_, _, key, err := storage.ParseURI(detail.StorageURI)
 	require.NoError(t, err)
@@ -447,7 +447,7 @@ func getURL(t *testing.T, router *gin.Engine, rawURL string) *httptest.ResponseR
 // 同一 URL 去掉 token 必须被拒绝（对象默认私有，不再匿名可读）。
 func TestPresignedGetURL_RoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	fs := newLocalFileStore(t, dir)
+	fs := newLocalStore(t, dir)
 	router := setupRouter(fs)
 
 	content := "download me"

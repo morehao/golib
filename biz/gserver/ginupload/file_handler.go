@@ -20,7 +20,7 @@ import (
 // @Param id path string true "文件ID"
 // @Success 200 {object} gincontext.DtoRender{data=fileDetailResponse}
 // @Router /files/{id} [get]
-func handleGetFileDetail(fs *filestore.FileStore) gin.HandlerFunc {
+func handleGetDetail(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var uri fileIDURI
 		if err := c.ShouldBindUri(&uri); err != nil {
@@ -28,13 +28,13 @@ func handleGetFileDetail(fs *filestore.FileStore) gin.HandlerFunc {
 			return
 		}
 
-		detail, err := fs.GetFile(c.Request.Context(), uri.ID)
+		detail, err := fs.Get(c.Request.Context(), uri.ID)
 		if err != nil {
 			gincontext.Fail(c, err)
 			return
 		}
 
-		gincontext.Success(c, toFileDetailResp(detail))
+		gincontext.Success(c, toFileResp(detail))
 	}
 }
 
@@ -45,7 +45,7 @@ func handleGetFileDetail(fs *filestore.FileStore) gin.HandlerFunc {
 // @Param id path string true "文件ID"
 // @Success 200 {object} gincontext.DtoRender{data=presignURLResponse}
 // @Router /files/{id}/presign-url [post]
-func handlePresignGetFileURL(fs *filestore.FileStore) gin.HandlerFunc {
+func handlePresignGet(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var uri fileIDURI
 		if err := c.ShouldBindUri(&uri); err != nil {
@@ -53,7 +53,7 @@ func handlePresignGetFileURL(fs *filestore.FileStore) gin.HandlerFunc {
 			return
 		}
 
-		presigned, err := fs.PresignGetFileURL(c.Request.Context(), uri.ID)
+		presigned, err := fs.PresignGet(c.Request.Context(), uri.ID)
 		if err != nil {
 			gincontext.Fail(c, err)
 			return
@@ -75,7 +75,7 @@ func handlePresignGetFileURL(fs *filestore.FileStore) gin.HandlerFunc {
 // @Param id path string true "文件ID"
 // @Success 200 {object} gincontext.DtoRender
 // @Router /files/{id} [delete]
-func handleDeleteFile(fs *filestore.FileStore) gin.HandlerFunc {
+func handleDelete(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var uri fileIDURI
 		if err := c.ShouldBindUri(&uri); err != nil {
@@ -83,7 +83,7 @@ func handleDeleteFile(fs *filestore.FileStore) gin.HandlerFunc {
 			return
 		}
 
-		if err := fs.DeleteFile(c.Request.Context(), uri.ID); err != nil {
+		if err := fs.Delete(c.Request.Context(), uri.ID); err != nil {
 			// DELETE 语义幂等：记录本就不存在时按成功处理（重复删除不报错）
 			if errors.Is(err, filestore.ErrFileNotFound) {
 				gincontext.Success(c, nil)
@@ -103,7 +103,7 @@ func handleDeleteFile(fs *filestore.FileStore) gin.HandlerFunc {
 // @Param id path string true "文件ID"
 // @Success 302 {string} string "重定向到文件URL"
 // @Router /files/{id}/redirect [get]
-func handleRedirectByID(fs *filestore.FileStore) gin.HandlerFunc {
+func handleRedirectByID(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var uri fileIDURI
 		if err := c.ShouldBindUri(&uri); err != nil {
@@ -121,7 +121,7 @@ func handleRedirectByID(fs *filestore.FileStore) gin.HandlerFunc {
 // @Param storage_uri query string false "存储URI"
 // @Success 302 {string} string "重定向到文件URL"
 // @Router /files/redirect [get]
-func handleRedirectByQuery(fs *filestore.FileStore) gin.HandlerFunc {
+func handleRedirectByQuery(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req getFileQueryRequest
 		if err := c.ShouldBindQuery(&req); err != nil {
@@ -138,8 +138,8 @@ func handleRedirectByQuery(fs *filestore.FileStore) gin.HandlerFunc {
 }
 
 // redirectToFileURL 按文件ID生成预签名URL并 302 重定向
-func redirectToFileURL(c *gin.Context, fs *filestore.FileStore, fileID string) {
-	presigned, err := fs.PresignGetFileURL(c.Request.Context(), fileID)
+func redirectToFileURL(c *gin.Context, fs *filestore.Store, fileID string) {
+	presigned, err := fs.PresignGet(c.Request.Context(), fileID)
 	if err != nil {
 		gincontext.Fail(c, err)
 		return
@@ -153,7 +153,7 @@ func redirectToFileURL(c *gin.Context, fs *filestore.FileStore, fileID string) {
 // @Param id path string true "文件ID"
 // @Success 200 {file} file "文件内容"
 // @Router /files/{id}/serve [get]
-func handleServeByID(fs *filestore.FileStore) gin.HandlerFunc {
+func handleServeByID(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var uri fileIDURI
 		if err := c.ShouldBindUri(&uri); err != nil {
@@ -171,7 +171,7 @@ func handleServeByID(fs *filestore.FileStore) gin.HandlerFunc {
 // @Param storage_uri query string false "存储URI"
 // @Success 200 {file} file "文件内容"
 // @Router /files/serve [get]
-func handleServeByQuery(fs *filestore.FileStore) gin.HandlerFunc {
+func handleServeByQuery(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req getFileQueryRequest
 		if err := c.ShouldBindQuery(&req); err != nil {
@@ -188,7 +188,7 @@ func handleServeByQuery(fs *filestore.FileStore) gin.HandlerFunc {
 }
 
 // serveFileByID 按文件ID输出文件内容
-func serveFileByID(c *gin.Context, fs *filestore.FileStore, fileID string) {
+func serveFileByID(c *gin.Context, fs *filestore.Store, fileID string) {
 	rc, detail, err := fs.Open(c.Request.Context(), fileID)
 	if err != nil {
 		gincontext.Fail(c, err)
@@ -214,36 +214,36 @@ func serveFileByID(c *gin.Context, fs *filestore.FileStore, fileID string) {
 
 // -- helpers --
 
-func resolveFileID(c *gin.Context, fs *filestore.FileStore, req getFileQueryRequest) (string, error) {
+func resolveFileID(c *gin.Context, fs *filestore.Store, req getFileQueryRequest) (string, error) {
 	if req.FileID != "" {
 		return req.FileID, nil
 	}
 	if req.StorageURI != "" {
-		return fs.GetFileUploadIDByStorageURI(c.Request.Context(), req.StorageURI)
+		return fs.FindIDByStorageURI(c.Request.Context(), req.StorageURI)
 	}
 	return "", fmt.Errorf("file_id or storage_uri is required")
 }
 
-func toFileRecordResp(detail *filestore.FileDetail) *fileRecordResponse {
+func toFileRecordResp(detail *filestore.File) *fileRecordResponse {
 	return &fileRecordResponse{
-		FileID:   detail.FileUploadID,
+		FileID:   detail.ID,
 		Name:     detail.Name,
 		MimeType: detail.MimeType,
 		Status:   string(detail.Status),
 	}
 }
 
-func toFileDetailResp(detail *filestore.FileDetail) *fileDetailResponse {
+func toFileResp(detail *filestore.File) *fileDetailResponse {
 	return &fileDetailResponse{
-		FileID:      detail.FileUploadID,
-		ContentHash: detail.ContentHash,
-		Name:        detail.Name,
-		Size:        detail.Size,
-		MimeType:    detail.MimeType,
-		StorageURI:  detail.StorageURI,
-		UploadID:    detail.UploadID,
-		Status:      string(detail.Status),
-		CreatedAt:   detail.CreatedAt.Format(time.RFC3339),
-		UpdatedAt:   detail.UpdatedAt.Format(time.RFC3339),
+		FileID:            detail.ID,
+		ContentHash:       detail.ContentHash,
+		Name:              detail.Name,
+		Size:              detail.Size,
+		MimeType:          detail.MimeType,
+		StorageURI:        detail.StorageURI,
+		MultipartUploadID: detail.MultipartUploadID,
+		Status:            string(detail.Status),
+		CreatedAt:         detail.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:         detail.UpdatedAt.Format(time.RFC3339),
 	}
 }

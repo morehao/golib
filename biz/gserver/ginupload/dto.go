@@ -49,13 +49,12 @@ type uploadRequest struct {
 	ContentHash string `form:"content_hash" binding:"required"` // 内容哈希(SHA256)，用于去重
 }
 
-type checkExistRequest struct {
+type existsByHashRequest struct {
 	ContentHash string `json:"content_hash" form:"content_hash" binding:"required"` // 内容哈希
 }
 
-type checkExistResponse struct {
-	Exists bool                `json:"exists"`         // 是否存在
-	File   *fileRecordResponse `json:"file,omitempty"` // 文件记录(存在时返回)
+type existsByHashResponse struct {
+	Exists bool `json:"exists"` // 是否存在
 }
 
 type createMultipartRequest struct {
@@ -66,8 +65,8 @@ type createMultipartRequest struct {
 }
 
 type createMultipartResponse struct {
-	FileID   string `json:"file_id"`   // 文件ID
-	UploadID string `json:"upload_id"` // 上传会话ID
+	FileID            string `json:"file_id"`             // 文件ID
+	MultipartUploadID string `json:"multipart_upload_id"` // 上传会话ID
 }
 
 // presignPartRequest 混合绑定：FileID 来自路径参数 :fileID（gincontext.BindPathParams），
@@ -92,16 +91,16 @@ type getFileQueryRequest struct {
 }
 
 type fileDetailResponse struct {
-	FileID      string `json:"file_id"`             // 文件ID
-	ContentHash string `json:"content_hash"`        // 内容哈希
-	Name        string `json:"name"`                // 文件名
-	Size        int64  `json:"size"`                // 文件大小(字节)
-	MimeType    string `json:"mime_type"`           // MIME类型
-	StorageURI  string `json:"storage_uri"`         // 存储URI
-	UploadID    string `json:"upload_id,omitempty"` // 上传会话ID(仅分片上传时有值)
-	Status      string `json:"status"`              // 文件状态
-	CreatedAt   string `json:"created_at"`          // 创建时间(RFC3339)
-	UpdatedAt   string `json:"updated_at"`          // 更新时间(RFC3339)
+	FileID            string `json:"file_id"`                       // 文件ID
+	ContentHash       string `json:"content_hash"`                  // 内容哈希
+	Name              string `json:"name"`                          // 文件名
+	Size              int64  `json:"size"`                          // 文件大小(字节)
+	MimeType          string `json:"mime_type"`                     // MIME类型
+	StorageURI        string `json:"storage_uri"`                   // 存储URI
+	MultipartUploadID string `json:"multipart_upload_id,omitempty"` // 上传会话ID(仅分片上传时有值)
+	Status            string `json:"status"`                        // 文件状态
+	CreatedAt         string `json:"created_at"`                    // 创建时间(RFC3339)
+	UpdatedAt         string `json:"updated_at"`                    // 更新时间(RFC3339)
 }
 
 // --- presign ---

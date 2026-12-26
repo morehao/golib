@@ -27,16 +27,16 @@ func assertServerGeneratedKey(t *testing.T, key, clientSupplied string) {
 	}
 }
 
-// TestUploadAndRecord_ServerGeneratedKey 客户端无法影响对象落点：
+// TestUpload_ServerGeneratedKey 客户端无法影响对象落点：
 // 落库的 StorageURI 必须是服务端生成的 key，且不同内容得到不同 key。
-func TestUploadAndRecord_ServerGeneratedKey(t *testing.T) {
+func TestUpload_ServerGeneratedKey(t *testing.T) {
 	db := newTestDB(t)
 	mock := &mockStorage{}
 	fs, err := New(db, mock, "test-bucket", WithAppScope())
 	require.NoError(t, err)
 	ctx := testCtx()
 
-	first, err := fs.UploadAndRecord(ctx, UploadAndRecordRequest{
+	first, err := fs.Upload(ctx, UploadRequest{
 		ContentHash: "key-a",
 		Name:        "a.bin",
 		Size:        4,
@@ -46,7 +46,7 @@ func TestUploadAndRecord_ServerGeneratedKey(t *testing.T) {
 	firstKey := mock.lastKey
 	assertServerGeneratedKey(t, firstKey, "client-chosen-key")
 
-	second, err := fs.UploadAndRecord(ctx, UploadAndRecordRequest{
+	second, err := fs.Upload(ctx, UploadRequest{
 		ContentHash: "key-b",
 		Name:        "b.bin",
 		Size:        4,
@@ -60,14 +60,14 @@ func TestUploadAndRecord_ServerGeneratedKey(t *testing.T) {
 	require.Equal(t, "s3://test-bucket/"+secondKey, second.StorageURI)
 }
 
-// TestInitMultipartUpload_ServerGeneratedKey 分片路径同样由服务端生成 key。
-func TestInitMultipartUpload_ServerGeneratedKey(t *testing.T) {
+// TestCreateMultipartUpload_ServerGeneratedKey 分片路径同样由服务端生成 key。
+func TestCreateMultipartUpload_ServerGeneratedKey(t *testing.T) {
 	db := newTestDB(t)
 	mock := &mockStorage{}
 	fs, err := New(db, mock, "test-bucket", WithAppScope())
 	require.NoError(t, err)
 
-	first, err := fs.InitMultipartUpload(testCtx(), InitMultipartUploadRequest{
+	first, err := fs.CreateMultipartUpload(testCtx(), CreateMultipartUploadRequest{
 		ContentHash: "mp-key-a",
 		Name:        "a.mp4",
 		Size:        1024,
@@ -77,7 +77,7 @@ func TestInitMultipartUpload_ServerGeneratedKey(t *testing.T) {
 	firstKey := mock.lastKey
 	assertServerGeneratedKey(t, firstKey, "a.mp4")
 
-	second, err := fs.InitMultipartUpload(testCtx(), InitMultipartUploadRequest{
+	second, err := fs.CreateMultipartUpload(testCtx(), CreateMultipartUploadRequest{
 		ContentHash: "mp-key-b",
 		Name:        "b.mp4",
 		Size:        2048,
@@ -91,13 +91,13 @@ func TestInitMultipartUpload_ServerGeneratedKey(t *testing.T) {
 	require.Equal(t, "s3://test-bucket/"+secondKey, second.StorageURI)
 }
 
-// TestInitMultipartUpload_DedupDoesNotCreateSession 本次改造的核心回归：
+// TestCreateMultipartUpload_DedupDoesNotCreateSession 本次改造的核心回归：
 // 去重命中时绝不创建分片会话、绝不写任何字节。
 //
 // 旧实现先 CreateMultipart(req.StoragePath) 再查库，命中已有内容时客户端上传的
 // 字节会落在客户端指定的 key 下且永不被任何 DB 行引用 —— 既浪费一次全量上传，
 // 又产生垃圾对象。本测试用 mock 统计 CreateMultipart 调用次数必须为 0 来证伪。
-func TestInitMultipartUpload_DedupDoesNotCreateSession(t *testing.T) {
+func TestCreateMultipartUpload_DedupDoesNotCreateSession(t *testing.T) {
 	db := newTestDB(t)
 	mock := &mockStorage{}
 	fs, err := New(db, mock, "test-bucket")
@@ -105,7 +105,7 @@ func TestInitMultipartUpload_DedupDoesNotCreateSession(t *testing.T) {
 	ctx := testCtx()
 
 	// 预置同 content_hash 的已有文件。
-	_, err = fs.UploadAndRecord(ctx, UploadAndRecordRequest{
+	_, err = fs.Upload(ctx, UploadRequest{
 		ContentHash: "dup-hash",
 		Name:        "existing.bin",
 		Size:        100,
@@ -115,10 +115,10 @@ func TestInitMultipartUpload_DedupDoesNotCreateSession(t *testing.T) {
 
 	mock.multipartCalls = 0
 	mock.putCalled = false
-	before, err := fs.uploadDao.CountByCond(ctx, &fileUploadCond{})
+	before, err := fs.fileDAO.CountByCond(ctx, &fileCond{})
 	require.NoError(t, err)
 
-	_, err = fs.InitMultipartUpload(ctx, InitMultipartUploadRequest{
+	_, err = fs.CreateMultipartUpload(ctx, CreateMultipartUploadRequest{
 		ContentHash: "dup-hash",
 		Name:        "again.bin",
 		Size:        100,
@@ -128,42 +128,42 @@ func TestInitMultipartUpload_DedupDoesNotCreateSession(t *testing.T) {
 	require.False(t, mock.putCalled, "去重命中时不得写任何字节")
 
 	// 不得产生新的上传记录。
-	after, err := fs.uploadDao.CountByCond(ctx, &fileUploadCond{})
+	after, err := fs.fileDAO.CountByCond(ctx, &fileCond{})
 	require.NoError(t, err)
 	require.Equal(t, before, after, "去重命中时不得写入上传记录")
 }
 
-// TestInitMultipartUpload_RollbackOnCreateFailure CreateMultipart 失败时必须回滚
-// 刚插入的 FileEntity，否则 /files/check-exist 会报"存在"而下载 404。
-func TestInitMultipartUpload_RollbackOnCreateFailure(t *testing.T) {
+// TestCreateMultipartUpload_RollbackOnCreateFailure CreateMultipart 失败时必须回滚
+// 刚插入的 blobEntity，否则 /files/exists-by-hash 会报"存在"而下载 404。
+func TestCreateMultipartUpload_RollbackOnCreateFailure(t *testing.T) {
 	db := newTestDB(t)
 	mock := &mockStorage{multipartFail: true}
 	fs, err := New(db, mock, "test-bucket")
 	require.NoError(t, err)
 	ctx := testCtx()
 
-	_, err = fs.InitMultipartUpload(ctx, InitMultipartUploadRequest{
+	_, err = fs.CreateMultipartUpload(ctx, CreateMultipartUploadRequest{
 		ContentHash: "rollback-hash",
 		Name:        "r.bin",
 		Size:        100,
 	})
 	require.Error(t, err)
 
-	fh, err := fs.fileDao.GetByCond(ctx, &fileCond{ContentHash: "rollback-hash"})
+	fh, err := fs.blobDAO.GetByCond(ctx, &blobCond{ContentHash: "rollback-hash"})
 	require.NoError(t, err)
-	require.Nil(t, fh, "CreateMultipart 失败后必须回滚 FileEntity")
+	require.Nil(t, fh, "CreateMultipart 失败后必须回滚 blobEntity")
 }
 
-// TestInitMultipartUpload_RejectsInvalidArgs content_hash 为空或 size <= 0 必须拒绝。
-func TestInitMultipartUpload_RejectsInvalidArgs(t *testing.T) {
+// TestCreateMultipartUpload_RejectsInvalidArgs content_hash 为空或 size <= 0 必须拒绝。
+func TestCreateMultipartUpload_RejectsInvalidArgs(t *testing.T) {
 	fs, err := New(newTestDB(t), &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 	ctx := testCtx()
 
-	_, err = fs.InitMultipartUpload(ctx, InitMultipartUploadRequest{Size: 1})
+	_, err = fs.CreateMultipartUpload(ctx, CreateMultipartUploadRequest{Size: 1})
 	require.ErrorIs(t, err, ErrInvalidArgument)
 
-	_, err = fs.InitMultipartUpload(ctx, InitMultipartUploadRequest{ContentHash: "h", Size: 0})
+	_, err = fs.CreateMultipartUpload(ctx, CreateMultipartUploadRequest{ContentHash: "h", Size: 0})
 	require.ErrorIs(t, err, ErrInvalidArgument)
 }
 
@@ -176,7 +176,7 @@ func TestCompleteMultipartUpload_SizeMismatch(t *testing.T) {
 	require.NoError(t, err)
 	ctx := testCtx()
 
-	detail, err := fs.InitMultipartUpload(ctx, InitMultipartUploadRequest{
+	detail, err := fs.CreateMultipartUpload(ctx, CreateMultipartUploadRequest{
 		ContentHash: "size-mismatch",
 		Name:        "m.bin",
 		Size:        1000,
@@ -184,21 +184,21 @@ func TestCompleteMultipartUpload_SizeMismatch(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = fs.CompleteMultipartUpload(ctx, CompleteMultipartUploadRequest{
-		ID:    detail.FileUploadID,
+		ID:    detail.ID,
 		Parts: []storage.PartInfo{{PartNumber: 1, ETag: "e1"}},
 	})
 	require.ErrorIs(t, err, ErrSizeMismatch)
 
 	// 对象与物理文件行都应被回收
 	require.True(t, mock.deleteCalled, "大小不符时已合并的对象应被删除")
-	fh, err := fs.fileDao.GetByCond(ctx, &fileCond{ContentHash: "size-mismatch"})
+	fh, err := fs.blobDAO.GetByCond(ctx, &blobCond{ContentHash: "size-mismatch"})
 	require.NoError(t, err)
 	require.Nil(t, fh)
 
-	updated, err := fs.GetFile(ctx, detail.FileUploadID)
+	updated, err := fs.Get(ctx, detail.ID)
 	require.NoError(t, err)
 	require.Equal(t, FileStatusAborted, updated.Status)
-	require.Empty(t, updated.FileID, "回滚后上传记录不得再引用已删除的 FileEntity")
+	require.Empty(t, updated.BlobID, "回滚后上传记录不得再引用已删除的 blobEntity")
 }
 
 // TestCompleteMultipartUpload_SizeMatch 大小一致时正常完成（completeSize == 声明值）。
@@ -209,7 +209,7 @@ func TestCompleteMultipartUpload_SizeMatch(t *testing.T) {
 	require.NoError(t, err)
 	ctx := testCtx()
 
-	detail, err := fs.InitMultipartUpload(ctx, InitMultipartUploadRequest{
+	detail, err := fs.CreateMultipartUpload(ctx, CreateMultipartUploadRequest{
 		ContentHash: "size-match",
 		Name:        "m.bin",
 		Size:        1000,
@@ -217,22 +217,22 @@ func TestCompleteMultipartUpload_SizeMatch(t *testing.T) {
 	require.NoError(t, err)
 
 	updated, err := fs.CompleteMultipartUpload(ctx, CompleteMultipartUploadRequest{
-		ID:    detail.FileUploadID,
+		ID:    detail.ID,
 		Parts: []storage.PartInfo{{PartNumber: 1, ETag: "e1"}},
 	})
 	require.NoError(t, err)
 	require.Equal(t, FileStatusCompleted, updated.Status)
 }
 
-// TestUploadAndRecord_RejectsDeclaredHashMismatch 声明了形如 SHA256 的哈希却与实测
+// TestUpload_RejectsDeclaredHashMismatch 声明了形如 SHA256 的哈希却与实测
 // 不符时必须拒绝，且不留下对象：否则客户端可用假哈希污染去重表。
-func TestUploadAndRecord_RejectsDeclaredHashMismatch(t *testing.T) {
+func TestUpload_RejectsDeclaredHashMismatch(t *testing.T) {
 	dir := t.TempDir()
-	fs := newLocalFileStore(t, dir)
+	fs := newLocalStore(t, dir)
 	ctx := testCtx()
 
 	declared := sha256Of("expected-content")
-	_, err := fs.UploadAndRecord(ctx, UploadAndRecordRequest{
+	_, err := fs.Upload(ctx, UploadRequest{
 		ContentHash: declared,
 		Name:        "fake.bin",
 		Size:        14,
@@ -240,7 +240,7 @@ func TestUploadAndRecord_RejectsDeclaredHashMismatch(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrHashMismatch)
 
-	fh, err := fs.fileDao.GetByCond(ctx, &fileCond{ContentHash: declared})
+	fh, err := fs.blobDAO.GetByCond(ctx, &blobCond{ContentHash: declared})
 	require.NoError(t, err)
 	require.Nil(t, fh, "校验失败不得登记文件记录")
 }
@@ -263,21 +263,21 @@ func TestListParts(t *testing.T) {
 	require.NoError(t, err)
 	ctx := testCtx()
 
-	detail, err := fs.InitMultipartUpload(ctx, InitMultipartUploadRequest{
+	detail, err := fs.CreateMultipartUpload(ctx, CreateMultipartUploadRequest{
 		ContentHash: "list-parts",
 		Name:        "l.bin",
 		Size:        100,
 	})
 	require.NoError(t, err)
 
-	out, err := fs.ListParts(ctx, detail.FileUploadID)
+	out, err := fs.ListParts(ctx, detail.ID)
 	require.NoError(t, err)
 	require.Len(t, out.Parts, 2)
 	require.Equal(t, int32(1), out.Parts[0].PartNumber)
 	require.True(t, out.IsTruncated)
 	require.Equal(t, int32(2), out.NextPartNumberMarker)
 	require.Equal(t, "test-bucket", mock.lastListPartsRef.Bucket)
-	require.Equal(t, detail.UploadID, mock.lastListPartsRef.UploadID)
+	require.Equal(t, detail.MultipartUploadID, mock.lastListPartsRef.UploadID)
 	require.Equal(t, mock.lastKey, mock.lastListPartsRef.Key, "必须使用会话对应的对象 key")
 }
 
@@ -289,14 +289,14 @@ func TestListParts_NotSupported(t *testing.T) {
 	require.NoError(t, err)
 	ctx := testCtx()
 
-	detail, err := fs.InitMultipartUpload(ctx, InitMultipartUploadRequest{
+	detail, err := fs.CreateMultipartUpload(ctx, CreateMultipartUploadRequest{
 		ContentHash: "list-parts-unsupported",
 		Name:        "u.bin",
 		Size:        100,
 	})
 	require.NoError(t, err)
 
-	_, err = fs.ListParts(ctx, detail.FileUploadID)
+	_, err = fs.ListParts(ctx, detail.ID)
 	require.ErrorIs(t, err, storage.ErrNotSupported)
 }
 
@@ -306,7 +306,7 @@ func TestListParts_NotMultipart(t *testing.T) {
 	require.NoError(t, err)
 	ctx := testCtx()
 
-	detail, err := fs.UploadAndRecord(ctx, UploadAndRecordRequest{
+	detail, err := fs.Upload(ctx, UploadRequest{
 		ContentHash: "list-parts-non-mp",
 		Name:        "n.bin",
 		Size:        1,
@@ -314,6 +314,6 @@ func TestListParts_NotMultipart(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, err = fs.ListParts(ctx, detail.FileUploadID)
+	_, err = fs.ListParts(ctx, detail.ID)
 	require.ErrorIs(t, err, ErrNotMultipartUpload)
 }
