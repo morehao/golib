@@ -31,7 +31,7 @@ func appInjectMiddleware(app string) gin.HandlerFunc {
 }
 
 // newObjectsRouter 注册完整路由组并挂 app 注入中间件。
-func newObjectsRouter(fs *filestore.FileStore, app string) *gin.Engine {
+func newObjectsRouter(fs *filestore.Store, app string) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	group := ginserver.NewRouterGroups(r, testAppName, []ginserver.VersionGroup{{Version: testVersion}}).MustGetGroup(testVersion)
@@ -46,11 +46,11 @@ func newObjectsRouter(fs *filestore.FileStore, app string) *gin.Engine {
 //
 // 覆盖：app-a 签发下载 URL → app-a 消费成功、app-b 消费 403。
 func TestPresignedGet_EnforcesAppBinding(t *testing.T) {
-	fs := newLocalFileStore(t, t.TempDir(), filestore.WithAppScope())
+	fs := newLocalStore(t, t.TempDir(), filestore.WithAppScope())
 
 	// app-a 上传一个真实文件（经组件 API，app 由 ctx 携带）。
 	ctxA := testAppContextFor("app-a")
-	detail, err := fs.UploadAndRecord(ctxA, filestore.UploadAndRecordRequest{
+	detail, err := fs.Upload(ctxA, filestore.UploadRequest{
 		ContentHash: sha256Hex("hello"),
 		Name:        "report.txt",
 		Size:        int64(len("hello")),
@@ -59,13 +59,13 @@ func TestPresignedGet_EnforcesAppBinding(t *testing.T) {
 	require.NoError(t, err)
 
 	// app-a 签发下载预签名 URL（local 驱动，URL 携带 token/expires，且已 app 绑定）。
-	presigned, err := fs.PresignGetFileURL(ctxA, detail.FileUploadID)
+	presigned, err := fs.PresignGet(ctxA, detail.ID)
 	require.NoError(t, err)
 	require.NotEmpty(t, presigned.URL)
 
 	u, err := url.Parse(presigned.URL)
 	require.NoError(t, err)
-	// newLocalFileStore 的 storage BaseURL 已含 "/v1/ginupload/objects" 前缀，故 u.Path
+	// newLocalStore 的 storage BaseURL 已含 "/v1/ginupload/objects" 前缀，故 u.Path
 	// 即本服务的完整路由路径（/v1/ginupload/objects/<bucket>/<key>），直接拼查询串。
 	reqPath := u.Path + "?" + u.RawQuery
 

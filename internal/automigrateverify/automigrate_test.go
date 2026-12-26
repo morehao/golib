@@ -104,12 +104,14 @@ var components = []component{
 			return err
 		},
 		typeChecks: map[string][]columnTypeCheck{
-			"core_file": {
+			"core_file_blob": {
 				{column: "id", mysql: "varchar(36)", postgres: "character varying(36)"},
 				{column: "content_hash", mysql: "varchar(64)", postgres: "character varying(64)"},
 				{column: "storage_uri", mysql: "varchar(512)", postgres: "character varying(512)"},
 			},
-			"core_file_upload": {
+			"core_file": {
+				{column: "blob_id", mysql: "varchar(36)", postgres: "character varying(36)"},
+				{column: "multipart_upload_id", mysql: "varchar(128)", postgres: "character varying(128)"},
 				{column: "status", mysql: "varchar(32)", postgres: "character varying(32)"},
 			},
 		},

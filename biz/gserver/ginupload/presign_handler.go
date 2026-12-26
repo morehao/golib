@@ -28,7 +28,7 @@ const (
 //
 // 注意：本端点是「存储协议」端点而非业务接口，错误按 HTTP 语义返回状态码
 // （非 Gin 客户端/浏览器 SDK 依赖状态码判断分片上传成败），成功仍返回 JSON envelope。
-func handlePresignedPut(fs *filestore.FileStore) gin.HandlerFunc {
+func handlePresignedPut(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 直传入口同样要有硬上限，否则单个请求即可写满磁盘
 		if limit := fs.MaxUploadBytes(); limit > 0 {
@@ -91,7 +91,7 @@ func handlePresignedPut(fs *filestore.FileStore) gin.HandlerFunc {
 // 必须携带有效 token：不做任何匿名放行——对象默认私有，读权限只来自服务端签发的
 // 预签名 URL（token 绑定 bucket/key/op/有效期，签名覆盖全部字段）。
 // 注意：GET 接口使用纯文本错误响应 + HTTP 状态码，便于浏览器直接访问调试。
-func handlePresignedGet(fs *filestore.FileStore) gin.HandlerFunc {
+func handlePresignedGet(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		bucket := strings.TrimSpace(c.Param("bucket"))
 		key := strings.TrimPrefix(c.Param("key"), "/")

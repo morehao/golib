@@ -18,7 +18,7 @@ import (
 
 const localTestBucket = "stagebucket"
 
-func newLocalFileStore(t *testing.T, dir string) *FileStore {
+func newLocalStore(t *testing.T, dir string) *Store {
 	t.Helper()
 	st, err := storage.New(storage.DriverLocal, storage.Config{BaseDir: dir})
 	require.NoError(t, err)
@@ -39,7 +39,7 @@ func objectPath(dir, key string) string {
 // TestMaxUploadBytes 默认有上限，且可被 StoreOption 覆盖。
 func TestMaxUploadBytes(t *testing.T) {
 	dir := t.TempDir()
-	def := newLocalFileStore(t, dir)
+	def := newLocalStore(t, dir)
 	require.Equal(t, defaultMaxUploadBytes, def.MaxUploadBytes())
 
 	st, err := storage.New(storage.DriverLocal, storage.Config{BaseDir: dir})
@@ -49,28 +49,28 @@ func TestMaxUploadBytes(t *testing.T) {
 	require.EqualValues(t, 2048, fs.MaxUploadBytes())
 }
 
-// TestDeleteFile_RefcountedObjectCleanup 删除上传记录时必须按引用计数回收对象：
-// 最后一条记录删除后对象与 FileEntity 一并消失；还有其它记录引用时对象保留。
-func TestDeleteFile_RefcountedObjectCleanup(t *testing.T) {
+// TestDelete_RefcountedObjectCleanup 删除上传记录时必须按引用计数回收对象：
+// 最后一条记录删除后对象与 blobEntity 一并消失；还有其它记录引用时对象保留。
+func TestDelete_RefcountedObjectCleanup(t *testing.T) {
 	dir := t.TempDir()
-	fs := newLocalFileStore(t, dir)
+	fs := newLocalStore(t, dir)
 	ctx := testCtx()
 
 	content := "shared-content"
 	hash := sha256Of(content)
 
-	// 同内容上传两次 → 两条上传记录共享同一个 FileEntity / 对象
+	// 同内容上传两次 → 两条上传记录共享同一个 blobEntity / 对象
 	var ids []string
 	var storageURI string
 	for i := 0; i < 2; i++ {
-		detail, err := fs.UploadAndRecord(ctx, UploadAndRecordRequest{
+		detail, err := fs.Upload(ctx, UploadRequest{
 			ContentHash: hash,
 			Name:        "shared.txt",
 			Size:        int64(len(content)),
 			Reader:      strings.NewReader(content),
 		})
 		require.NoError(t, err)
-		ids = append(ids, detail.FileUploadID)
+		ids = append(ids, detail.ID)
 		storageURI = detail.StorageURI
 	}
 	_, _, objectKey, err := fs.parseStorageURI(storageURI)
@@ -79,35 +79,35 @@ func TestDeleteFile_RefcountedObjectCleanup(t *testing.T) {
 	require.FileExists(t, objectPath(dir, objectKey))
 
 	// 删除第一条：仍有引用，对象必须保留
-	require.NoError(t, fs.DeleteFile(ctx, ids[0]))
+	require.NoError(t, fs.Delete(ctx, ids[0]))
 	require.FileExists(t, objectPath(dir, objectKey), "还有引用时对象不能被删")
 
-	// 删除第二条（最后一条）：对象与 FileEntity 都应被回收
-	require.NoError(t, fs.DeleteFile(ctx, ids[1]))
+	// 删除第二条（最后一条）：对象与 blobEntity 都应被回收
+	require.NoError(t, fs.Delete(ctx, ids[1]))
 	_, statErr := os.Stat(objectPath(dir, objectKey))
 	require.True(t, os.IsNotExist(statErr), "最后一条引用删除后对象必须被回收")
 
-	fh, err := fs.fileDao.GetByCond(ctx, &fileCond{ContentHash: hash})
+	fh, err := fs.blobDAO.GetByCond(ctx, &blobCond{ContentHash: hash})
 	require.NoError(t, err)
-	require.Nil(t, fh, "FileEntity 应随最后一条记录一起删除")
+	require.Nil(t, fh, "blobEntity 应随最后一条记录一起删除")
 
 	// 再上传同内容：对象与记录应重新建立
-	detail, err := fs.UploadAndRecord(ctx, UploadAndRecordRequest{
+	detail, err := fs.Upload(ctx, UploadRequest{
 		ContentHash: hash,
 		Name:        "again.txt",
 		Size:        int64(len(content)),
 		Reader:      strings.NewReader(content),
 	})
 	require.NoError(t, err)
-	require.NotEmpty(t, detail.FileUploadID)
+	require.NotEmpty(t, detail.ID)
 	_, _, newKey, err := fs.parseStorageURI(detail.StorageURI)
 	require.NoError(t, err)
 	require.FileExists(t, objectPath(dir, newKey))
 }
 
-// TestDeleteFile_NotFound 删除不存在的记录必须报错，而不是静默成功。
-func TestDeleteFile_NotFound(t *testing.T) {
-	fs := newLocalFileStore(t, t.TempDir())
-	err := fs.DeleteFile(testCtx(), "not-exist")
+// TestDelete_NotFound 删除不存在的记录必须报错，而不是静默成功。
+func TestDelete_NotFound(t *testing.T) {
+	fs := newLocalStore(t, t.TempDir())
+	err := fs.Delete(testCtx(), "not-exist")
 	require.ErrorIs(t, err, ErrFileNotFound)
 }

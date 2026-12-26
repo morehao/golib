@@ -27,7 +27,7 @@ const maxFormFieldBytes = 1 << 20 // 1MB
 // 上传说明：对象 key 由服务端生成，客户端无法指定落点。文件内容经服务端代理写入
 // 存储，并由服务端边写边计数得到权威 size。表单用受控内存上限解析，超出部分自动
 // 落临时文件，堆占用与文件体积无关；请求体上限由 filestore.WithMaxUploadBytes 控制。
-func handleUpload(fs *filestore.FileStore) gin.HandlerFunc {
+func handleUpload(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 给整个请求体一个硬上限，避免无边界占用磁盘/带宽
 		if limit := fs.MaxUploadBytes(); limit > 0 {
@@ -64,7 +64,7 @@ func handleUpload(fs *filestore.FileStore) gin.HandlerFunc {
 		}
 		defer f.Close()
 
-		detail, err := fs.UploadAndRecord(c.Request.Context(), filestore.UploadAndRecordRequest{
+		detail, err := fs.Upload(c.Request.Context(), filestore.UploadRequest{
 			ContentHash: contentHash,
 			Name:        fh.Filename,
 			Size:        fh.Size,
@@ -72,7 +72,7 @@ func handleUpload(fs *filestore.FileStore) gin.HandlerFunc {
 			Reader:      f,
 		})
 		if err != nil {
-			gincontext.Fail(c, fmt.Errorf("upload: %w", err))
+			failFileOp(c, fmt.Errorf("upload: %w", err))
 			return
 		}
 
@@ -94,26 +94,23 @@ func failUpload(c *gin.Context, err error) {
 // @Summary 检查文件是否存在
 // @accept application/json
 // @Produce application/json
-// @Param req body checkExistRequest true "内容哈希"
-// @Success 200 {object} gincontext.DtoRender{data=checkExistResponse}
-// @Router /files/check-exist [post]
-func handleCheckExist(fs *filestore.FileStore) gin.HandlerFunc {
+// @Param req body existsByHashRequest true "内容哈希"
+// @Success 200 {object} gincontext.DtoRender{data=existsByHashResponse}
+// @Router /files/exists-by-hash [post]
+func handleExistsByHash(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var req checkExistRequest
+		var req existsByHashRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
 			return
 		}
-		detail, exists, err := fs.CheckExist(c.Request.Context(), req.ContentHash)
+		exists, err := fs.ExistsByHash(c.Request.Context(), req.ContentHash)
 		if err != nil {
 			gincontext.Fail(c, err)
 			return
 		}
 
-		resp := checkExistResponse{Exists: exists}
-		if exists && detail != nil {
-			resp.File = toFileRecordResp(detail)
-		}
+		resp := existsByHashResponse{Exists: exists}
 		gincontext.Success(c, resp)
 	}
 }
@@ -125,7 +122,7 @@ func handleCheckExist(fs *filestore.FileStore) gin.HandlerFunc {
 // @Param req body createMultipartRequest true "创建分片上传"
 // @Success 200 {object} gincontext.DtoRender{data=createMultipartResponse}
 // @Router /files/multipart [post]
-func handleCreateMultipartUpload(fs *filestore.FileStore) gin.HandlerFunc {
+func handleCreateMultipartUpload(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req createMultipartRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
@@ -133,7 +130,7 @@ func handleCreateMultipartUpload(fs *filestore.FileStore) gin.HandlerFunc {
 			return
 		}
 
-		detail, err := fs.InitMultipartUpload(c.Request.Context(), filestore.InitMultipartUploadRequest{
+		detail, err := fs.CreateMultipartUpload(c.Request.Context(), filestore.CreateMultipartUploadRequest{
 			ContentHash: req.ContentHash,
 			Name:        req.Name,
 			Size:        req.Size,
@@ -145,8 +142,8 @@ func handleCreateMultipartUpload(fs *filestore.FileStore) gin.HandlerFunc {
 		}
 
 		gincontext.Success(c, createMultipartResponse{
-			FileID:   detail.FileUploadID,
-			UploadID: detail.UploadID,
+			FileID:            detail.ID,
+			MultipartUploadID: detail.MultipartUploadID,
 		})
 	}
 }
@@ -159,7 +156,7 @@ func handleCreateMultipartUpload(fs *filestore.FileStore) gin.HandlerFunc {
 // @Param req body presignPartRequest true "分片上传"
 // @Success 200 {object} gincontext.DtoRender{data=presignURLResponse}
 // @Router /files/multipart/{fileID}/parts [post]
-func handlePresignUploadPartURL(fs *filestore.FileStore) gin.HandlerFunc {
+func handlePresignUploadPart(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req presignPartRequest
 		if err := gincontext.BindPathParams(c, &req); err != nil {
@@ -170,7 +167,7 @@ func handlePresignUploadPartURL(fs *filestore.FileStore) gin.HandlerFunc {
 			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
 			return
 		}
-		presigned, err := fs.PresignUploadPartURL(c.Request.Context(), req.FileID, req.PartNumber)
+		presigned, err := fs.PresignUploadPart(c.Request.Context(), req.FileID, req.PartNumber)
 		if err != nil {
 			gincontext.Fail(c, err)
 			return
@@ -193,7 +190,7 @@ func handlePresignUploadPartURL(fs *filestore.FileStore) gin.HandlerFunc {
 // @Param req body completeMultipartRequest true "完成分片上传"
 // @Success 200 {object} gincontext.DtoRender{data=fileRecordResponse}
 // @Router /files/multipart/{fileID}/complete [post]
-func handleCompleteMultipartUpload(fs *filestore.FileStore) gin.HandlerFunc {
+func handleCompleteMultipartUpload(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req completeMultipartRequest
 		if err := gincontext.BindPathParams(c, &req); err != nil {
@@ -231,7 +228,7 @@ func handleCompleteMultipartUpload(fs *filestore.FileStore) gin.HandlerFunc {
 // @Param part_number_marker query int false "从该分片号之后继续列举"
 // @Success 200 {object} gincontext.DtoRender{data=listPartsResponse}
 // @Router /files/{id}/parts [get]
-func handleListParts(fs *filestore.FileStore) gin.HandlerFunc {
+func handleListParts(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var uri fileIDURI
 		if err := c.ShouldBindUri(&uri); err != nil {
@@ -277,7 +274,7 @@ func handleListParts(fs *filestore.FileStore) gin.HandlerFunc {
 // @Param fileID path uint true "文件ID"
 // @Success 200 {object} gincontext.DtoRender
 // @Router /files/multipart/{fileID} [delete]
-func handleAbortMultipartUpload(fs *filestore.FileStore) gin.HandlerFunc {
+func handleAbortMultipartUpload(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var uri multipartFileIDURI
 		if err := c.ShouldBindUri(&uri); err != nil {

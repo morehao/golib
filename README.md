@@ -319,11 +319,11 @@ err = elector.Run(ctx, distlock.Callbacks{
 ## filestore
 
 ### Overview
-`filestore` is the **file business layer** on top of `storage` (S3 / local): it adds persisted metadata, content-hash deduplication, multipart upload sessions, and presigned-URL issuing/verification. Content and metadata are separated — `core_file` records the physical file (hash, size, storage path), `core_file_upload` records each upload attempt (upload ID, status, business scene), so content info is not duplicated.
+`filestore` is the **file business layer** on top of `storage` (S3 / local): it adds persisted metadata, content-hash deduplication, multipart upload sessions, and presigned-URL issuing/verification. `core_file` stores logical files and `core_file_blob` stores their shared content metadata.
 
 ### Features
 - Upload state machine: `uploading -> merging -> completed`, abnormal paths land in `aborted`
-- Deduplication: one `core_file` row per content hash; re-uploading identical content returns the existing record
+- Deduplication: repeated uploads within an app create independent files that share a blob
 - Multipart upload sessions and presigned URL issuing/verification
 - Owns its tables; `New`/`Init` auto-migrate by default (idempotent), or pass `WithoutAutoMigrate()` and run `filestore.Migrate(db)` from the release pipeline
 - Complete MySQL and PostgreSQL DDL in [filestore README](filestore/README.md)

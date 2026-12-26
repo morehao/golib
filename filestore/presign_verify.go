@@ -17,11 +17,11 @@ import (
 )
 
 // 预签名 token 的协议、编解码、key/op 校验与错误定义均在 storage 包一处实现
-// （storage/presign_token.go / storage/errors.go）。本文件保留 FileStore 的
+// （storage/presign_token.go / storage/errors.go）。本文件保留 Store 的
 // 预签名端点处理（HandlePresigned*）与 token 消费入口的薄转发。
 //
 // 业务线绑定（app 绑 token）在本文件内实现，且**不改动 storage 包的 token 协议**：
-//   - 签发：FileStore 在驱动返回的 token 之上再附加一层 app 绑定签名
+//   - 签发：Store 在驱动返回的 token 之上再附加一层 app 绑定签名
 //     （见 applyPresignAppBound）；app 参与 HMAC，客户端无法改写；
 //   - 消费：VerifyPresignedTokenForContext 先按 storage 协议校验 token 本身，再按
 //     ctx 中的 app 校验 app 绑定，不符即拒绝（防跨 app 转发 URL 越权读写）。
@@ -49,14 +49,14 @@ const appBoundTokenSegments = 4
 
 // applyPresignAppBound 给驱动返回的预签名请求附加 app 绑定签名。
 //
-// 仅在 FileStore 启用了 app 隔离（WithAppScope）且 ctx 携带 app 时生效：
+// 仅在 Store 启用了 app 隔离（WithAppScope）且 ctx 携带 app 时生效：
 //   - appScope 关：不绑 app，原样返回驱动签发的 URL（走 storage 原协议）；
 //   - appScope 开但 ctx 无 app：理论上由上传/取 URL 前置的 requireApp 拦下，
 //     此处兜底原样返回，绝不破坏既有链路。
 //
 // 驱动器不支持预签名（如 mock 返回的 URL 无 token 查询参数）或 URL 不可解析时
 // 原样返回，绝不破坏既有链路。
-func (s *FileStore) applyPresignAppBound(ctx context.Context, presigned *storage.PresignedRequest) (*storage.PresignedRequest, error) {
+func (s *Store) applyPresignAppBound(ctx context.Context, presigned *storage.PresignedRequest) (*storage.PresignedRequest, error) {
 	if presigned == nil {
 		return nil, nil
 	}
@@ -72,7 +72,7 @@ func (s *FileStore) applyPresignAppBound(ctx context.Context, presigned *storage
 
 // rewritePresignedApp 把 app 绑定写入预签名 URL 的 token 查询参数。
 // 用 net/url 解析与重排，base64url 的 "." 分段不会被 URL 转义。
-func (s *FileStore) rewritePresignedApp(presigned *storage.PresignedRequest, app string) (*storage.PresignedRequest, error) {
+func (s *Store) rewritePresignedApp(presigned *storage.PresignedRequest, app string) (*storage.PresignedRequest, error) {
 	u, err := url.Parse(presigned.URL)
 	if err != nil {
 		return presigned, nil // URL 不可解析：非本函数责任，原样返回
@@ -222,7 +222,7 @@ func hmacSignB64(secret, payloadB64 string) string {
 // ---- 预签名端点处理 ----
 
 // HandlePresignedPut 处理预签名 PUT 请求，将请求 body 写入 storage。
-func (s *FileStore) HandlePresignedPut(ctx context.Context, bucket, key string, body io.Reader, contentType string) (*storage.PutObjectResult, error) {
+func (s *Store) HandlePresignedPut(ctx context.Context, bucket, key string, body io.Reader, contentType string) (*storage.PutObjectResult, error) {
 	opts := []storage.PutOption{}
 	if contentType != "" {
 		opts = append(opts, storage.WithContentType(contentType))
@@ -232,11 +232,11 @@ func (s *FileStore) HandlePresignedPut(ctx context.Context, bucket, key string, 
 
 // HandlePresignedUploadPart 处理预签名分片 PUT 请求：请求体作为指定分片写入，
 // 流式透传，不缓存整个分片。
-func (s *FileStore) HandlePresignedUploadPart(ctx context.Context, bucket, key, uploadID string, partNumber int32, body io.Reader) (*storage.PartInfo, error) {
+func (s *Store) HandlePresignedUploadPart(ctx context.Context, bucket, key, uploadID string, partNumber int32, body io.Reader) (*storage.PartInfo, error) {
 	return s.st.UploadPart(ctx, storage.MultipartRef{Bucket: bucket, Key: key, UploadID: uploadID}, partNumber, body)
 }
 
 // HandlePresignedGet 处理预签名 GET 请求，从 storage 读取并返回数据。
-func (s *FileStore) HandlePresignedGet(ctx context.Context, bucket, key string) (*storage.GetObjectResult, error) {
+func (s *Store) HandlePresignedGet(ctx context.Context, bucket, key string) (*storage.GetObjectResult, error) {
 	return s.st.GetObject(ctx, bucket, key)
 }

@@ -158,7 +158,7 @@ func newTestDB(t *testing.T) *gorm.DB {
 }
 
 // testApp 是测试统一使用的业务线标识；testCtx 返回携带该 app 的 ctx，
-// 满足 core_file / core_file_upload 的租户隔离（fail-closed：缺 app 会报 ErrAppMissing）。
+// 满足 core_file_blob / core_file 的租户隔离（fail-closed：缺 app 会报 ErrAppMissing）。
 const testApp = "test-app"
 
 func testCtx() context.Context {
@@ -175,26 +175,26 @@ func TestNewAutoMigrate(t *testing.T) {
 	fs, err := New(db, st, "test-bucket")
 	require.NoError(t, err)
 	require.NotNil(t, fs)
-	require.True(t, db.Migrator().HasTable(&FileEntity{}))
-	require.True(t, db.Migrator().HasTable(&FileUploadEntity{}))
+	require.True(t, db.Migrator().HasTable(&blobEntity{}))
+	require.True(t, db.Migrator().HasTable(&fileEntity{}))
 }
 
-func TestCheckExist_NotFound(t *testing.T) {
+func TestFindByHash_NotFound(t *testing.T) {
 	db := newTestDB(t)
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 
-	detail, hit, err := fs.CheckExist(testCtx(), "nonexistent")
+	detail, hit, err := fs.FindByHash(testCtx(), "nonexistent")
 	require.NoError(t, err)
 	require.False(t, hit)
 	require.Nil(t, detail)
 }
 
-// seedUpload 用 UploadAndRecord 造一条已完成的上传记录，供前置数据使用。
+// seedUpload 用 Upload 造一条已完成的上传记录，供前置数据使用。
 // mockStorage 不消费 reader，因此 Size 取声明值。
-func seedUpload(t *testing.T, fs *FileStore, hash, name string, size int64) *FileDetail {
+func seedUpload(t *testing.T, fs *Store, hash, name string, size int64) *File {
 	t.Helper()
-	detail, err := fs.UploadAndRecord(testCtx(), UploadAndRecordRequest{
+	detail, err := fs.Upload(testCtx(), UploadRequest{
 		ContentHash: hash,
 		Name:        name,
 		Size:        size,
@@ -204,7 +204,7 @@ func seedUpload(t *testing.T, fs *FileStore, hash, name string, size int64) *Fil
 	return detail
 }
 
-func TestCheckExist_Found(t *testing.T) {
+func TestFindByHash_Found(t *testing.T) {
 	db := newTestDB(t)
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
@@ -212,24 +212,24 @@ func TestCheckExist_Found(t *testing.T) {
 	detail := seedUpload(t, fs, "abc123", "test.txt", 100)
 	require.NotNil(t, detail)
 
-	found, hit, err := fs.CheckExist(testCtx(), "abc123")
+	found, hit, err := fs.FindByHash(testCtx(), "abc123")
 	require.NoError(t, err)
 	require.True(t, hit)
 	require.Equal(t, "abc123", found.ContentHash)
 
-	// 命中时必须是「上传维度」的完整详情：HTTP 层把 FileUploadID 当作对外的 file_id，
+	// 命中时必须是「上传维度」的完整详情：HTTP 层把 ID 当作对外的 file_id，
 	// Name/MimeType/Status 也取自上传记录。只填物理文件字段会让响应退化成空 file 对象。
-	require.Equal(t, detail.FileUploadID, found.FileUploadID)
-	require.NotEmpty(t, found.FileUploadID)
+	require.Equal(t, detail.ID, found.ID)
+	require.NotEmpty(t, found.ID)
 	require.Equal(t, "test.txt", found.Name)
 	require.Equal(t, FileStatusCompleted, found.Status)
-	require.Equal(t, detail.FileID, found.FileID)
+	require.Equal(t, detail.BlobID, found.BlobID)
 	require.Equal(t, int64(100), found.Size)
 }
 
-// TestUploadAndRecord_SameContentHash_DifferentName 同 content_hash 不同 name：
+// TestUpload_SameContentHash_DifferentName 同 content_hash 不同 name：
 // 复用同一条物理文件记录，但产生各自的上传记录。
-func TestUploadAndRecord_SameContentHash_DifferentName(t *testing.T) {
+func TestUpload_SameContentHash_DifferentName(t *testing.T) {
 	db := newTestDB(t)
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
@@ -239,17 +239,17 @@ func TestUploadAndRecord_SameContentHash_DifferentName(t *testing.T) {
 
 	detail2 := seedUpload(t, fs, "dup-fp", "b.txt", 10)
 	require.Equal(t, "b.txt", detail2.Name)
-	require.NotEqual(t, detail1.FileUploadID, detail2.FileUploadID)
-	require.Equal(t, detail1.FileID, detail2.FileID)
+	require.NotEqual(t, detail1.ID, detail2.ID)
+	require.Equal(t, detail1.BlobID, detail2.BlobID)
 }
 
-func TestUploadAndRecord_Success(t *testing.T) {
+func TestUpload_Success(t *testing.T) {
 	db := newTestDB(t)
 	mock := &mockStorage{}
 	fs, err := New(db, mock, "test-bucket")
 	require.NoError(t, err)
 
-	detail, err := fs.UploadAndRecord(testCtx(), UploadAndRecordRequest{
+	detail, err := fs.Upload(testCtx(), UploadRequest{
 		ContentHash: "fp123",
 		Name:        "photo.jpg",
 		Size:        1024,
@@ -264,47 +264,47 @@ func TestUploadAndRecord_Success(t *testing.T) {
 	require.Equal(t, "s3://test-bucket/"+mock.lastKey, detail.StorageURI)
 }
 
-func TestUploadAndRecord_Dedup_SameContentHash(t *testing.T) {
+func TestUpload_Dedup_SameContentHash(t *testing.T) {
 	db := newTestDB(t)
 	mock := &mockStorage{}
 	fs, err := New(db, mock, "test-bucket")
 	require.NoError(t, err)
 
-	req1 := UploadAndRecordRequest{
+	req1 := UploadRequest{
 		ContentHash: "dedup",
 		Name:        "same.txt",
 		Size:        100,
 		Reader:      strings.NewReader("data"),
 	}
 
-	first, err := fs.UploadAndRecord(testCtx(), req1)
+	first, err := fs.Upload(testCtx(), req1)
 	require.NoError(t, err)
 	require.True(t, mock.putCalled)
 
 	mock.putCalled = false
 
-	req2 := UploadAndRecordRequest{
+	req2 := UploadRequest{
 		ContentHash: "dedup",
 		Name:        "other.txt",
 		Size:        100,
 		Reader:      strings.NewReader("data"),
 	}
 
-	second, err := fs.UploadAndRecord(testCtx(), req2)
+	second, err := fs.Upload(testCtx(), req2)
 	require.NoError(t, err)
 	require.False(t, mock.putCalled, "should skip upload on duplicate content hash")
-	require.NotEqual(t, first.FileUploadID, second.FileUploadID, "should create new file record for different name")
-	require.Equal(t, first.FileID, second.FileID, "should reuse same file hash")
+	require.NotEqual(t, first.ID, second.ID, "should create new file record for different name")
+	require.Equal(t, first.BlobID, second.BlobID, "should reuse same file hash")
 	require.Equal(t, "other.txt", second.Name)
 }
 
-func TestUploadAndRecord_PutObjectError(t *testing.T) {
+func TestUpload_PutObjectError(t *testing.T) {
 	db := newTestDB(t)
 	mock := &mockStorage{putFail: true}
 	fs, err := New(db, mock, "test-bucket")
 	require.NoError(t, err)
 
-	_, err = fs.UploadAndRecord(testCtx(), UploadAndRecordRequest{
+	_, err = fs.Upload(testCtx(), UploadRequest{
 		ContentHash: "fail",
 		Name:        "fail.txt",
 		Size:        100,
@@ -313,30 +313,30 @@ func TestUploadAndRecord_PutObjectError(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestGetFile(t *testing.T) {
+func TestGet(t *testing.T) {
 	db := newTestDB(t)
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 
 	created := seedUpload(t, fs, "gettest", "get.txt", 1)
 
-	found, err := fs.GetFile(testCtx(), created.FileUploadID)
+	found, err := fs.Get(testCtx(), created.ID)
 	require.NoError(t, err)
-	require.Equal(t, created.FileUploadID, found.FileUploadID)
+	require.Equal(t, created.ID, found.ID)
 	require.Equal(t, created.StorageURI, found.StorageURI)
 	require.True(t, strings.HasPrefix(found.StorageURI, "s3://test-bucket/"+objectKeyPrefix), found.StorageURI)
 }
 
-func TestGetFile_NotFound(t *testing.T) {
+func TestGet_NotFound(t *testing.T) {
 	db := newTestDB(t)
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 
-	_, err = fs.GetFile(testCtx(), "not-exist")
+	_, err = fs.Get(testCtx(), "not-exist")
 	require.ErrorIs(t, err, ErrFileNotFound)
 }
 
-func TestPresignGetFileURL_Success(t *testing.T) {
+func TestPresignGet_Success(t *testing.T) {
 	db := newTestDB(t)
 	mock := &mockStorage{}
 	fs, err := New(db, mock, "test-bucket")
@@ -344,7 +344,7 @@ func TestPresignGetFileURL_Success(t *testing.T) {
 
 	detail := seedUpload(t, fs, "url-test", "test.txt", 100)
 
-	presigned, err := fs.PresignGetFileURL(testCtx(), detail.FileUploadID, WithExpires(time.Hour))
+	presigned, err := fs.PresignGet(testCtx(), detail.ID, WithExpires(time.Hour))
 	require.NoError(t, err)
 	require.True(t, mock.presignGetURLCalled)
 	require.Contains(t, presigned.URL, "presign.example.com")
@@ -352,36 +352,36 @@ func TestPresignGetFileURL_Success(t *testing.T) {
 	require.NotNil(t, presigned.Headers)
 }
 
-func TestPresignGetFileURL_NotFound(t *testing.T) {
+func TestPresignGet_NotFound(t *testing.T) {
 	db := newTestDB(t)
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 
-	_, err = fs.PresignGetFileURL(testCtx(), "not-exist", WithExpires(time.Hour))
+	_, err = fs.PresignGet(testCtx(), "not-exist", WithExpires(time.Hour))
 	require.ErrorIs(t, err, ErrFileNotFound)
 }
 
-func TestDeleteFile(t *testing.T) {
+func TestDelete(t *testing.T) {
 	db := newTestDB(t)
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 
 	created := seedUpload(t, fs, "deltest", "del.txt", 1)
 
-	err = fs.DeleteFile(testCtx(), created.FileUploadID)
+	err = fs.Delete(testCtx(), created.ID)
 	require.NoError(t, err)
 
-	_, err = fs.GetFile(testCtx(), created.FileUploadID)
+	_, err = fs.Get(testCtx(), created.ID)
 	require.ErrorIs(t, err, ErrFileNotFound)
 }
 
-func TestInitMultipartUpload_Success(t *testing.T) {
+func TestCreateMultipartUpload_Success(t *testing.T) {
 	db := newTestDB(t)
 	mock := &mockStorage{}
 	fs, err := New(db, mock, "test-bucket")
 	require.NoError(t, err)
 
-	detail, err := fs.InitMultipartUpload(testCtx(), InitMultipartUploadRequest{
+	detail, err := fs.CreateMultipartUpload(testCtx(), CreateMultipartUploadRequest{
 		ContentHash: "mp-fp",
 		Name:        "large.mp4",
 		Size:        10485760,
@@ -392,74 +392,74 @@ func TestInitMultipartUpload_Success(t *testing.T) {
 	require.True(t, mock.multipartCalled)
 	require.True(t, strings.HasPrefix(mock.lastKey, objectKeyPrefix), "key 必须由服务端生成: %s", mock.lastKey)
 	require.NotContains(t, mock.lastKey, "videos/large.mp4", "客户端字符串不得出现在 key 中")
-	require.Equal(t, "mock-upload-id-123", detail.UploadID)
+	require.Equal(t, "mock-upload-id-123", detail.MultipartUploadID)
 	require.Equal(t, FileStatusUploading, detail.Status)
 	require.Equal(t, "s3://test-bucket/"+mock.lastKey, detail.StorageURI)
 }
 
-func TestInitMultipartUpload_InvalidArgs(t *testing.T) {
+func TestCreateMultipartUpload_InvalidArgs(t *testing.T) {
 	db := newTestDB(t)
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 
-	_, err = fs.InitMultipartUpload(testCtx(), InitMultipartUploadRequest{})
+	_, err = fs.CreateMultipartUpload(testCtx(), CreateMultipartUploadRequest{})
 	require.ErrorIs(t, err, ErrInvalidArgument)
 }
 
-func TestPresignUploadPartURL_Success(t *testing.T) {
+func TestPresignUploadPart_Success(t *testing.T) {
 	db := newTestDB(t)
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 
-	detail, err := fs.InitMultipartUpload(testCtx(), InitMultipartUploadRequest{
+	detail, err := fs.CreateMultipartUpload(testCtx(), CreateMultipartUploadRequest{
 		ContentHash: "presign-test",
 		Name:        "test.mp4",
 		Size:        1000,
 	})
 	require.NoError(t, err)
 
-	part1, err := fs.PresignUploadPartURL(testCtx(), detail.FileUploadID, 1, WithExpires(time.Hour))
+	part1, err := fs.PresignUploadPart(testCtx(), detail.ID, 1, WithExpires(time.Hour))
 	require.NoError(t, err)
 	require.Contains(t, part1.URL, "presign.example.com")
 	require.Contains(t, part1.URL, "1h0m0s")
 	// 回归：分片 URL 必须携带该次分片会话的 upload_id 与请求的 part_number，
 	// 否则 PUT 会把分片整体写到最终对象，complete 永远缺片。
-	require.Contains(t, part1.URL, "upload_id="+detail.UploadID)
+	require.Contains(t, part1.URL, "upload_id="+detail.MultipartUploadID)
 	require.Contains(t, part1.URL, "part_number=1")
 	// 回归：签名覆盖的 Headers 必须一并返回，HTTP 层丢弃它会让客户端直传 403。
 	require.NotEmpty(t, part1.Method)
 	require.NotNil(t, part1.Headers)
 
-	part2, err := fs.PresignUploadPartURL(testCtx(), detail.FileUploadID, 2, WithExpires(time.Hour))
+	part2, err := fs.PresignUploadPart(testCtx(), detail.ID, 2, WithExpires(time.Hour))
 	require.NoError(t, err)
 	require.Contains(t, part2.URL, "part_number=2")
 	require.NotEqual(t, part1.URL, part2.URL, "不同分片的预签名 URL 不能相同")
 
-	_, err = fs.PresignUploadPartURL(testCtx(), detail.FileUploadID, 0, WithExpires(time.Hour))
+	_, err = fs.PresignUploadPart(testCtx(), detail.ID, 0, WithExpires(time.Hour))
 	require.ErrorIs(t, err, ErrInvalidArgument)
 }
 
-func TestPresignUploadPartURL_NotMultipart(t *testing.T) {
+func TestPresignUploadPart_NotMultipart(t *testing.T) {
 	db := newTestDB(t)
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 
 	detail := seedUpload(t, fs, "non-mp", "small.txt", 100)
 
-	_, err = fs.PresignUploadPartURL(testCtx(), detail.FileUploadID, 1, WithExpires(time.Hour))
+	_, err = fs.PresignUploadPart(testCtx(), detail.ID, 1, WithExpires(time.Hour))
 	require.ErrorIs(t, err, ErrNotMultipartUpload)
 }
 
-func TestPresignUploadPartURL_NotFound(t *testing.T) {
+func TestPresignUploadPart_NotFound(t *testing.T) {
 	db := newTestDB(t)
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 
-	_, err = fs.PresignUploadPartURL(testCtx(), "not-exist", 1, WithExpires(time.Hour))
+	_, err = fs.PresignUploadPart(testCtx(), "not-exist", 1, WithExpires(time.Hour))
 	require.ErrorIs(t, err, ErrFileNotFound)
 }
 
-func TestPresignGetFileURL_DefaultExpiry(t *testing.T) {
+func TestPresignGet_DefaultExpiry(t *testing.T) {
 	db := newTestDB(t)
 	mock := &mockStorage{}
 	fs, err := New(db, mock, "test-bucket")
@@ -467,25 +467,25 @@ func TestPresignGetFileURL_DefaultExpiry(t *testing.T) {
 
 	detail := seedUpload(t, fs, "default-expiry", "test.txt", 100)
 
-	presigned, err := fs.PresignGetFileURL(testCtx(), detail.FileUploadID)
+	presigned, err := fs.PresignGet(testCtx(), detail.ID)
 	require.NoError(t, err)
 	require.True(t, mock.presignGetURLCalled)
 	require.Contains(t, presigned.URL, defaultPresignExpiry.String())
 }
 
-func TestPresignUploadPartURL_WithExpires(t *testing.T) {
+func TestPresignUploadPart_WithExpires(t *testing.T) {
 	db := newTestDB(t)
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 
-	detail, err := fs.InitMultipartUpload(testCtx(), InitMultipartUploadRequest{
+	detail, err := fs.CreateMultipartUpload(testCtx(), CreateMultipartUploadRequest{
 		ContentHash: "presign-expires-test",
 		Name:        "test.mp4",
 		Size:        1000,
 	})
 	require.NoError(t, err)
 
-	presigned, err := fs.PresignUploadPartURL(testCtx(), detail.FileUploadID, 1, WithExpires(5*time.Minute))
+	presigned, err := fs.PresignUploadPart(testCtx(), detail.ID, 1, WithExpires(5*time.Minute))
 	require.NoError(t, err)
 	require.Contains(t, presigned.URL, "5m0s")
 }
@@ -495,7 +495,7 @@ func TestCompleteMultipartUpload_Success(t *testing.T) {
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 
-	detail, err := fs.InitMultipartUpload(testCtx(), InitMultipartUploadRequest{
+	detail, err := fs.CreateMultipartUpload(testCtx(), CreateMultipartUploadRequest{
 		ContentHash: "complete-test",
 		Name:        "test.mp4",
 		Size:        1000,
@@ -507,12 +507,12 @@ func TestCompleteMultipartUpload_Success(t *testing.T) {
 		{PartNumber: 2, ETag: "etag-2"},
 	}
 	updated, err := fs.CompleteMultipartUpload(testCtx(), CompleteMultipartUploadRequest{
-		ID:    detail.FileUploadID,
+		ID:    detail.ID,
 		Parts: parts,
 	})
 	require.NoError(t, err)
 	require.Equal(t, FileStatusCompleted, updated.Status)
-	require.Empty(t, updated.UploadID)
+	require.Empty(t, updated.MultipartUploadID)
 }
 
 func TestCompleteMultipartUpload_NotMultipart(t *testing.T) {
@@ -522,7 +522,7 @@ func TestCompleteMultipartUpload_NotMultipart(t *testing.T) {
 
 	detail := seedUpload(t, fs, "complete-non-mp", "small.txt", 100)
 
-	_, err = fs.CompleteMultipartUpload(testCtx(), CompleteMultipartUploadRequest{ID: detail.FileUploadID})
+	_, err = fs.CompleteMultipartUpload(testCtx(), CompleteMultipartUploadRequest{ID: detail.ID})
 	require.ErrorIs(t, err, ErrNotMultipartUpload)
 }
 
@@ -531,17 +531,17 @@ func TestAbortMultipartUpload_Success(t *testing.T) {
 	fs, err := New(db, &mockStorage{}, "test-bucket")
 	require.NoError(t, err)
 
-	detail, err := fs.InitMultipartUpload(testCtx(), InitMultipartUploadRequest{
+	detail, err := fs.CreateMultipartUpload(testCtx(), CreateMultipartUploadRequest{
 		ContentHash: "abort-test",
 		Name:        "test.mp4",
 		Size:        1000,
 	})
 	require.NoError(t, err)
 
-	err = fs.AbortMultipartUpload(testCtx(), detail.FileUploadID)
+	err = fs.AbortMultipartUpload(testCtx(), detail.ID)
 	require.NoError(t, err)
 
-	aborted, err := fs.GetFile(testCtx(), detail.FileUploadID)
+	aborted, err := fs.Get(testCtx(), detail.ID)
 	require.NoError(t, err)
 	require.Equal(t, FileStatusAborted, aborted.Status)
 }
@@ -553,14 +553,14 @@ func TestAbortMultipartUpload_NotMultipart(t *testing.T) {
 
 	detail := seedUpload(t, fs, "abort-non-mp", "small.txt", 100)
 
-	err = fs.AbortMultipartUpload(testCtx(), detail.FileUploadID)
+	err = fs.AbortMultipartUpload(testCtx(), detail.ID)
 	require.ErrorIs(t, err, ErrNotMultipartUpload)
 }
 
-// TestDeleteFileRecord_ReclaimsUnreferencedObject 删除最后一条上传记录后，物理文件行
-// 与存储对象一并回收（此前只删记录：对象永久泄漏，且 FileID 永远指向已无人引用的文件）。
+// TestDeleteRecord_ReclaimsUnreferencedObject 删除最后一条上传记录后，物理文件行
+// 与存储对象一并回收（此前只删记录：对象永久泄漏，且 BlobID 永远指向已无人引用的文件）。
 // 同内容重新上传会重建文件行与对象，去重语义不受影响。
-func TestDeleteFileRecord_ReclaimsUnreferencedObject(t *testing.T) {
+func TestDeleteRecord_ReclaimsUnreferencedObject(t *testing.T) {
 	db := newTestDB(t)
 	mock := &mockStorage{}
 	fs, err := New(db, mock, "test-bucket")
@@ -569,9 +569,9 @@ func TestDeleteFileRecord_ReclaimsUnreferencedObject(t *testing.T) {
 
 	detail1 := seedUpload(t, fs, "hash-persist", "first.txt", 100)
 
-	require.NoError(t, fs.DeleteFile(ctx, detail1.FileUploadID))
+	require.NoError(t, fs.Delete(ctx, detail1.ID))
 
-	fh, err := fs.fileDao.GetByCond(ctx, &fileCond{ContentHash: "hash-persist"})
+	fh, err := fs.blobDAO.GetByCond(ctx, &blobCond{ContentHash: "hash-persist"})
 	require.NoError(t, err)
 	require.Nil(t, fh, "最后一条引用删除后物理文件行应被回收")
 	require.True(t, mock.deleteCalled, "存储对象应被删除")
@@ -581,13 +581,13 @@ func TestDeleteFileRecord_ReclaimsUnreferencedObject(t *testing.T) {
 
 	detail2 := seedUpload(t, fs, "hash-persist", "second.txt", 100)
 	require.Equal(t, "second.txt", detail2.Name)
-	require.NotEqual(t, detail1.FileUploadID, detail2.FileUploadID)
-	require.NotEmpty(t, detail2.FileID, "重新上传应重建文件行")
+	require.NotEqual(t, detail1.ID, detail2.ID)
+	require.NotEmpty(t, detail2.BlobID, "重新上传应重建文件行")
 }
 
-// TestDeleteFile_RefcountKeepsSharedObject 同一物理文件被多条记录引用时，
+// TestDelete_RefcountKeepsSharedObject 同一物理文件被多条记录引用时，
 // 删除其中一条不能删对象。
-func TestDeleteFile_RefcountKeepsSharedObject(t *testing.T) {
+func TestDelete_RefcountKeepsSharedObject(t *testing.T) {
 	db := newTestDB(t)
 	mock := &mockStorage{}
 	fs, err := New(db, mock, "test-bucket")
@@ -596,17 +596,17 @@ func TestDeleteFile_RefcountKeepsSharedObject(t *testing.T) {
 
 	first := seedUpload(t, fs, "shared-hash", "a.txt", 10)
 	second := seedUpload(t, fs, "shared-hash", "b.txt", 10)
-	require.Equal(t, first.FileID, second.FileID)
+	require.Equal(t, first.BlobID, second.BlobID)
 
-	require.NoError(t, fs.DeleteFile(ctx, first.FileUploadID))
+	require.NoError(t, fs.Delete(ctx, first.ID))
 	require.False(t, mock.deleteCalled, "仍有引用时不能删除存储对象")
-	fh, err := fs.fileDao.GetByID(ctx, first.FileID)
+	fh, err := fs.blobDAO.GetByID(ctx, first.BlobID)
 	require.NoError(t, err)
 	require.NotNil(t, fh, "仍有引用时物理文件行必须保留")
 
-	require.NoError(t, fs.DeleteFile(ctx, second.FileUploadID))
+	require.NoError(t, fs.Delete(ctx, second.ID))
 	require.True(t, mock.deleteCalled, "最后一条引用删除后对象应被回收")
-	fh, err = fs.fileDao.GetByID(ctx, first.FileID)
+	fh, err = fs.blobDAO.GetByID(ctx, first.BlobID)
 	require.NoError(t, err)
 	require.Nil(t, fh)
 }

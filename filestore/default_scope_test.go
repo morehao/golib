@@ -27,7 +27,7 @@ func TestDefault_NoAppScope_UploadWorksWithoutApp(t *testing.T) {
 
 	ctx := context.Background() // 无 app 上下文
 
-	detail, err := fs.UploadAndRecord(ctx, UploadAndRecordRequest{
+	detail, err := fs.Upload(ctx, UploadRequest{
 		ContentHash: "default-hash",
 		Name:        "photo.jpg",
 		Size:        4,
@@ -49,23 +49,23 @@ func TestDefault_NoAppScope_UploadWorksWithoutApp(t *testing.T) {
 	require.NotContains(t, key, testApp, "非隔离模式的 key 不应出现 app 段")
 
 	// 落库的 app_id 应为空串（未注册租户回调，Create 不补 app_id）。
-	require.True(t, fs.fileDao != nil)
-	fh, err := fs.fileDao.GetByCond(ctx, &fileCond{ContentHash: "default-hash"})
+	require.True(t, fs.blobDAO != nil)
+	fh, err := fs.blobDAO.GetByCond(ctx, &blobCond{ContentHash: "default-hash"})
 	require.NoError(t, err)
 	require.NotNil(t, fh)
 	require.Empty(t, fh.AppID, "非隔离模式下 app_id 应为空串")
 
-	// 无 app 也能按 id 查询（GetFile）。
-	got, err := fs.GetFile(ctx, detail.FileUploadID)
+	// 无 app 也能按 id 查询（Get）。
+	got, err := fs.Get(ctx, detail.ID)
 	require.NoError(t, err)
 	require.Equal(t, "photo.jpg", got.Name)
 	require.Equal(t, detail.StorageURI, got.StorageURI)
 
-	// 无 app 也能 CheckExist。
-	hit, ok, err := fs.CheckExist(ctx, "default-hash")
+	// 无 app 也能 FindByHash。
+	hit, ok, err := fs.FindByHash(ctx, "default-hash")
 	require.NoError(t, err)
 	require.True(t, ok)
-	require.Equal(t, detail.FileUploadID, hit.FileUploadID)
+	require.Equal(t, detail.ID, hit.ID)
 }
 
 // TestDefault_NoAppScope_PresignNotAppBound 默认 New（无 WithAppScope）：
@@ -82,7 +82,7 @@ func TestDefault_NoAppScope_PresignNotAppBound(t *testing.T) {
 	require.NoError(t, err)
 
 	ctx := context.Background() // 无 app
-	detail, err := fs.UploadAndRecord(ctx, UploadAndRecordRequest{
+	detail, err := fs.Upload(ctx, UploadRequest{
 		ContentHash: sha256Of("hello-default"),
 		Name:        "h.txt",
 		Size:        13,
@@ -90,7 +90,7 @@ func TestDefault_NoAppScope_PresignNotAppBound(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	presigned, err := fs.PresignGetFileURL(ctx, detail.FileUploadID)
+	presigned, err := fs.PresignGet(ctx, detail.ID)
 	require.NoError(t, err)
 
 	u, err := url.Parse(presigned.URL)

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- **filestore**：`FileStore` → `Store`，`FileDetail` → `File`，原 `FileUploadID/FileID/UploadID` 分别改为 `ID/BlobID/MultipartUploadID`。包级单例入口改为 `Default()`。
+- **filestore**：`UploadAndRecord/GetFile/DeleteFile/CheckExist` 改为 `Upload/Get/Delete/FindByHash`，新增 `ExistsByHash`、`UploadByHash`。分片初始化改为 `CreateMultipartUpload`，预签名统一为 `PresignGet/PresignPut/PresignUploadPart`，PUT 使用 `WithExpires`。
+- **数据库**：升级前按 [filestore 迁移说明](filestore/README.md#表与索引) 转换旧表，逻辑文件使用 `core_file`，内容使用 `core_file_blob`。
+- **ginupload**：查重改为 `POST /files/exists-by-hash`，仅返回存在标志。分片会话字段改为 `multipart_upload_id`。
+
 ## [v1.38.4] - 2026-11-17
 
 ### Fixes

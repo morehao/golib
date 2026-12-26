@@ -7,22 +7,22 @@ import (
 	"github.com/morehao/golib/storage"
 )
 
-type FileDetail struct {
-	FileUploadID string
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
-	FileID       string
-	UploadID     string
-	Name         string
-	MimeType     string
-	Status       FileStatus
-	Scene        string
-	ContentHash  string
-	Size         int64
-	StorageURI   string
+type File struct {
+	ID                string
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	BlobID            string
+	MultipartUploadID string
+	Name              string
+	MimeType          string
+	Status            FileStatus
+	Scene             string
+	ContentHash       string
+	Size              int64
+	StorageURI        string
 }
 
-type UploadAndRecordRequest struct {
+type UploadRequest struct {
 	ContentHash string
 	Name        string
 	Size        int64
@@ -31,7 +31,7 @@ type UploadAndRecordRequest struct {
 	Scene       string
 }
 
-type InitMultipartUploadRequest struct {
+type CreateMultipartUploadRequest struct {
 	ContentHash string
 	Name        string
 	Size        int64
@@ -42,4 +42,13 @@ type InitMultipartUploadRequest struct {
 type CompleteMultipartUploadRequest struct {
 	ID    string
 	Parts []storage.PartInfo
+}
+
+// UploadByHashRequest describes a new reference to verified content.
+type UploadByHashRequest struct {
+	ContentHash string
+	Name        string
+	MimeType    string
+	Scene       string
+	Size        int64
 }

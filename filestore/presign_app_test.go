@@ -15,9 +15,9 @@ import (
 //  1. 跨 app 同内容各存一份，不跨 app 共享去重（含物理对象各自独立）；
 //  2. 预签名 token 绑定 app，跨 app 转发/篡改 app 一律拒绝。
 
-// newLocalSignedFileStore 构造带签名密钥与 BaseURL 的 local 驱动 FileStore，
+// newLocalSignedStore 构造带签名密钥与 BaseURL 的 local 驱动 Store，
 // 以便签发真实（可被 storage 校验）的预签名 token。
-func newLocalSignedFileStore(t *testing.T) *FileStore {
+func newLocalSignedStore(t *testing.T) *Store {
 	t.Helper()
 	st, err := storage.New(storage.DriverLocal, storage.Config{
 		BaseDir:    t.TempDir(),
@@ -31,7 +31,7 @@ func newLocalSignedFileStore(t *testing.T) *FileStore {
 }
 
 // TestCrossApp_SameContent_NotSharedDedup 跨 app 上传相同内容：
-// 去重收敛到 app 内——各 app 得到各自的 FileEntity（不同 FileID）与各自的物理对象
+// 去重收敛到 app 内——各 app 得到各自的 blobEntity（不同 BlobID）与各自的物理对象
 // （不同 StorageURI / 各 app 前缀），互不共享、删一个不影响另一个。
 func TestCrossApp_SameContent_NotSharedDedup(t *testing.T) {
 	db := newTestDB(t)
@@ -44,18 +44,18 @@ func TestCrossApp_SameContent_NotSharedDedup(t *testing.T) {
 	ctxA := testCtxForApp("app-a")
 	ctxB := testCtxForApp("app-b")
 
-	putA := func() *FileDetail {
+	putA := func() *File {
 		mock.putCalled = false
-		d, e := fs.UploadAndRecord(ctxA, UploadAndRecordRequest{
+		d, e := fs.Upload(ctxA, UploadRequest{
 			ContentHash: hash, Name: "a.txt", Size: int64(len(content)), Reader: strings.NewReader(content),
 		})
 		require.NoError(t, e)
 		require.True(t, mock.putCalled, "app-a 首次上传应真正写入对象")
 		return d
 	}
-	putB := func() *FileDetail {
+	putB := func() *File {
 		mock.putCalled = false
-		d, e := fs.UploadAndRecord(ctxB, UploadAndRecordRequest{
+		d, e := fs.Upload(ctxB, UploadRequest{
 			ContentHash: hash, Name: "b.txt", Size: int64(len(content)), Reader: strings.NewReader(content),
 		})
 		require.NoError(t, e)
@@ -66,30 +66,30 @@ func TestCrossApp_SameContent_NotSharedDedup(t *testing.T) {
 	da := putA()
 	db1 := putB()
 
-	// 物理文件记录各自独立（不同 FileID / 不同 StorageURI）。
-	require.NotEqual(t, da.FileID, db1.FileID, "跨 app 同内容必须各自独立的 FileEntity")
+	// 物理文件记录各自独立（不同 BlobID / 不同 StorageURI）。
+	require.NotEqual(t, da.BlobID, db1.BlobID, "跨 app 同内容必须各自独立的 blobEntity")
 	require.NotEqual(t, da.StorageURI, db1.StorageURI, "跨 app 同内容必须各自独立的物理对象")
 	require.Contains(t, da.StorageURI, "/app-a/", "app-a 的对象应落在 app-a 前缀下")
 	require.Contains(t, db1.StorageURI, "/app-b/", "app-b 的对象应落在 app-b 前缀下")
 
-	// 各自 app 内的 CheckExist 只命中自己的文件；同 app 内第二次才命中去重。
-	hitA, ok, e := fs.CheckExist(ctxA, hash)
+	// 各自 app 内的 FindByHash 只命中自己的文件；同 app 内第二次才命中去重。
+	hitA, ok, e := fs.FindByHash(ctxA, hash)
 	require.NoError(t, e)
 	require.True(t, ok)
-	require.Equal(t, da.FileUploadID, hitA.FileUploadID, "app-a 的 CheckExist 应命中 app-a 自己的记录")
+	require.Equal(t, da.ID, hitA.ID, "app-a 的 FindByHash 应命中 app-a 自己的记录")
 
 	mock.putCalled = false
-	againA, e := fs.UploadAndRecord(ctxA, UploadAndRecordRequest{
+	againA, e := fs.Upload(ctxA, UploadRequest{
 		ContentHash: hash, Name: "a2.txt", Size: int64(len(content)), Reader: strings.NewReader(content),
 	})
 	require.NoError(t, e)
 	require.False(t, mock.putCalled, "同一 app 内同内容第二次上传应命中本 app 去重，不重复写对象")
-	require.Equal(t, da.FileID, againA.FileID, "同一 app 内应复用本 app 的物理文件")
+	require.Equal(t, da.BlobID, againA.BlobID, "同一 app 内应复用本 app 的物理文件")
 
 	// 删除 app-a 的文件，app-b 的仍应存在（不共享）。
-	require.NoError(t, fs.DeleteFile(ctxA, againA.FileUploadID))
-	require.NoError(t, fs.DeleteFile(ctxA, da.FileUploadID))
-	fhB, e := fs.fileDao.GetByID(ctxB, db1.FileID)
+	require.NoError(t, fs.Delete(ctxA, againA.ID))
+	require.NoError(t, fs.Delete(ctxA, da.ID))
+	fhB, e := fs.blobDAO.GetByID(ctxB, db1.BlobID)
 	require.NoError(t, e)
 	require.NotNil(t, fhB, "删除 app-a 的对象不得影响 app-b 的物理文件")
 }
@@ -97,16 +97,16 @@ func TestCrossApp_SameContent_NotSharedDedup(t *testing.T) {
 // TestPresign_CrossApp_Rejected 预签名 token 绑 app：
 // app-a 上下文签发的 URL，用 app-b 上下文消费必须被拒绝（防跨 app 转发越权读写）。
 func TestPresign_CrossApp_Rejected(t *testing.T) {
-	fs := newLocalSignedFileStore(t)
+	fs := newLocalSignedStore(t)
 	ctxA := testCtxForApp("app-a")
 	ctxB := testCtxForApp("app-b")
 
-	detail, err := fs.UploadAndRecord(ctxA, UploadAndRecordRequest{
+	detail, err := fs.Upload(ctxA, UploadRequest{
 		ContentHash: sha256Of("hello"), Name: "h.txt", Size: 5, Reader: strings.NewReader("hello"),
 	})
 	require.NoError(t, err)
 
-	presigned, err := fs.PresignGetFileURL(ctxA, detail.FileUploadID)
+	presigned, err := fs.PresignGet(ctxA, detail.ID)
 	require.NoError(t, err)
 
 	u, err := url.Parse(presigned.URL)
@@ -138,14 +138,14 @@ func TestPresign_CrossApp_Rejected(t *testing.T) {
 // TestPresign_TamperApp_Rejected 篡改 token 里的 app 字段（把 app-a 改成 app-b）
 // 必须被拒绝：app 参与 HMAC，重算签名不符。
 func TestPresign_TamperApp_Rejected(t *testing.T) {
-	fs := newLocalSignedFileStore(t)
+	fs := newLocalSignedStore(t)
 	ctxA := testCtxForApp("app-a")
 
-	detail, err := fs.UploadAndRecord(ctxA, UploadAndRecordRequest{
+	detail, err := fs.Upload(ctxA, UploadRequest{
 		ContentHash: sha256Of("tamper"), Name: "t.txt", Size: 6, Reader: strings.NewReader("tamper"),
 	})
 	require.NoError(t, err)
-	presigned, err := fs.PresignGetFileURL(ctxA, detail.FileUploadID)
+	presigned, err := fs.PresignGet(ctxA, detail.ID)
 	require.NoError(t, err)
 
 	u, err := url.Parse(presigned.URL)
