@@ -86,6 +86,14 @@ err = fs.AbortMultipartUpload(ctx, session.FileUploadID)
 
 // 预签名回调（bucket/key 由 token 校验）
 res, err := fs.HandlePresignedPut(ctx, bucket, key, body, contentType)
+
+// 预签名直传（服务端代签 URL，字节不经过服务端）：
+// 1) 为服务端自选的 staging key 签发预签名 PUT URL（token 绑 app）
+req, err := fs.PresignPutUploadURL(ctx, bucket, key, 10*time.Minute)
+// 2) 客户端直传完成后，用已在 storage 的对象登记 core_file_upload（复用/新建 core_file）
+detail, err := fs.RecordUploaded(ctx, filestore.RecordUploadedRequest{
+    Key: key, ContentHash: hash, Size: n, Name: "a.png", MimeType: "image/png",
+})
 ```
 
 导出错误（`errors.Is` 判别）：`ErrFileNotFound`、`ErrInvalidArgument`、`ErrNotMultipartUpload`、

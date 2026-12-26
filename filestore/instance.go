@@ -112,3 +112,13 @@ func HandlePresignedUploadPart(ctx context.Context, bucket, key, uploadID string
 func HandlePresignedGet(ctx context.Context, bucket, key string) (*storage.GetObjectResult, error) {
 	return Get().HandlePresignedGet(ctx, bucket, key)
 }
+
+// PresignPutUploadURL 为自选 key 签发预签名 PUT URL（包级单例入口）。
+func PresignPutUploadURL(ctx context.Context, bucket, key string, ttl time.Duration) (*storage.PresignedRequest, error) {
+	return Get().PresignPutUploadURL(ctx, bucket, key, ttl)
+}
+
+// RecordUploaded 用已在 storage 的对象登记一条 core_file_upload（包级单例入口）。
+func RecordUploaded(ctx context.Context, req RecordUploadedRequest) (*FileDetail, error) {
+	return Get().RecordUploaded(ctx, req)
+}
