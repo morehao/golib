@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/morehao/golib/storage"
+	"github.com/morehao/golib/storage/driver/internal/pathcheck"
 )
 
 // 预签名 token 的协议与编解码统一由 storage 包提供（storage/presign_token.go），
@@ -24,14 +25,26 @@ const (
 type presignPayload = storage.PresignTokenPayload
 
 func (d *driver) PresignGetObject(ctx context.Context, bucket, key string, ttl time.Duration, opts ...storage.GetOption) (*storage.PresignedRequest, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if d.signSecret == "" {
+		return nil, storage.ErrNotSupported
+	}
+	if len(opts) > 0 {
 		return nil, storage.ErrNotSupported
 	}
 	return d.generatePresignedURL(bucket, key, presignOpGet, "", 0, ttl)
 }
 
 func (d *driver) PresignPutObject(ctx context.Context, bucket, key string, ttl time.Duration, opts ...storage.PutOption) (*storage.PresignedRequest, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if d.signSecret == "" {
+		return nil, storage.ErrNotSupported
+	}
+	if len(opts) > 0 {
 		return nil, storage.ErrNotSupported
 	}
 	return d.generatePresignedURL(bucket, key, presignOpPut, "", 0, ttl)
@@ -40,7 +53,16 @@ func (d *driver) PresignPutObject(ctx context.Context, bucket, key string, ttl t
 // PresignUploadPartObject 为单个分片生成预签名请求：URL 仍指向本服务的对象端点，
 // 但 token 内绑定了 upload_id 与 part_number（签名覆盖），消费端据此把请求体
 // 作为分片写入对应的分片会话，而不是整体覆盖最终对象。
-func (d *driver) PresignUploadPartObject(ctx context.Context, ref storage.MultipartRef, number int32, ttl time.Duration, _ ...storage.PutOption) (*storage.PresignedRequest, error) {
+func (d *driver) PresignUploadPartObject(ctx context.Context, ref storage.MultipartRef, number int32, ttl time.Duration, opts ...storage.PutOption) (*storage.PresignedRequest, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(opts) > 0 {
+		return nil, fmt.Errorf("%w: part presigning does not accept PutOption", storage.ErrNotSupported)
+	}
+	if err := storage.ValidatePartCount(number, d.Caps()); err != nil {
+		return nil, err
+	}
 	if d.signSecret == "" {
 		return nil, storage.ErrNotSupported
 	}
@@ -51,6 +73,12 @@ func (d *driver) PresignUploadPartObject(ctx context.Context, ref storage.Multip
 }
 
 func (d *driver) generatePresignedURL(bucket, key, op, uploadID string, partNumber int32, ttl time.Duration) (*storage.PresignedRequest, error) {
+	if err := pathcheck.ValidateBucket(bucket); err != nil {
+		return nil, err
+	}
+	if err := validateLocalKey(key); err != nil {
+		return nil, err
+	}
 	if d.baseURL == "" {
 		return nil, fmt.Errorf("%w: BaseURL is required for presigned URL", storage.ErrInvalidConfig)
 	}

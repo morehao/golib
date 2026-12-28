@@ -106,10 +106,12 @@ Kodo 的注意事项（均为 2026-09-22 对 `cn-north-1` 真实端点实测）�
 `Storage = Base + Multipart + Ext`：
 
 - **Base**：`PutObject` / `GetObject` / `DeleteObject` / `DeleteObjects` / `ListObjects`
-- **Multipart**：`CreateMultipartUpload` / `UploadPart` / `CompleteMultipartUpload` / `AbortMultipartUpload`
+- **Multipart**：`CreateMultipart` / `UploadPart` / `ListParts` / `CompleteMultipart` / `AbortMultipart`
 - **Ext**：`HeadObject` / `CopyObject` / `PresignGetObject` / `PresignPutObject` / `PresignUploadPartObject` / `PathBuilder`
 
-不支持的组合返回 `storage.ErrNotSupported`；错误变量见 `storage/types.go`，判断一律用 `errors.Is`。
+调用方可以单独依赖 `CapabilityProvider`、`ObjectInspector`、`ObjectCopier`、`Presigner` 或 `PathProvider`。
+
+不支持的组合返回 `storage.ErrNotSupported`；错误变量见 `storage/errors.go`，判断一律用 `errors.Is`。
 
 ### 列举与分页
 
@@ -127,7 +129,7 @@ for {
         return err
     }
     for _, obj := range out.Contents {
-        _ = obj.Path.Key()
+        _ = obj.Key
     }
     if !out.IsTruncated {
         break
@@ -136,7 +138,7 @@ for {
 }
 ```
 
-local 驱动按字典序遍历并提前终止，内存占用上界为单页大小；`MaxKeys` 为 0 时按 1000 处理。
+local 从前缀对应的目录开始，按完整 key 字典序分页，跳过游标之前的无关子树。遍历会读取并排序沿途的目录项，超大单目录仍有内存开销。`MaxKeys` 为 0 时按 1000 处理。
 `IsTruncated` 仅在确实还有下一项时为 true，因此不会出现多余的空页往返。
 
 ### 路径与 URI
@@ -173,7 +175,8 @@ token = base64url(payloadJSON) + "." + base64url(HMAC-SHA256(secret, base64url(p
 
 ```go
 url, err := st.PresignPutObject(ctx, bucket, key, 15*time.Minute)
-url, err := st.PresignUploadPartObject(ctx, bucket, key, uploadID, partNumber, 15*time.Minute)
+ref := storage.MultipartRef{Bucket: bucket, Key: key, UploadID: uploadID}
+partReq, err := st.PresignUploadPartObject(ctx, ref, partNumber, 15*time.Minute)
 ```
 
 消费端拿到请求后：
@@ -187,37 +190,39 @@ if payload.Op != storage.PresignOpPutPart { /* ErrPresignOpMismatch */ }
 
 云厂商驱动由 SDK 直接签发 SigV4 URL，不经过该 token 协议。
 
+所有内置驱动的分片预签名均不接受 `PutOption`。local 的 GET 和 PUT 预签名也不支持附加选项。
+传入这些选项会返回 `ErrNotSupported`。S3 预签名 PUT 支持 StorageClass，仅原生支持 If-None-Match 的驱动允许条件预签名。
+
 ## 分片上传
 
 ```go
-uploadID, err := st.CreateMultipartUpload(ctx, bucket, key, storage.WithContentType("video/mp4"))
-part, err := st.UploadPart(ctx, bucket, key, uploadID, 1, reader) // 返回内容 MD5 作为 ETag
-err = st.CompleteMultipartUpload(ctx, bucket, key, uploadID, []storage.CompletedPart{
-    {PartNumber: 1, ETag: part.ETag},
-})
-// 失败路径
-_ = st.AbortMultipartUpload(ctx, bucket, key, uploadID)
+uploadID, err := st.CreateMultipart(ctx, bucket, key, storage.CreateMultipartInput{ContentType: "video/mp4"})
+if err != nil { return err }
+ref := storage.MultipartRef{Bucket: bucket, Key: key, UploadID: uploadID}
+part, err := st.UploadPart(ctx, ref, 1, reader)
+if err != nil { return err } // 可重传。放弃时调用 st.AbortMultipart(ctx, ref)
+info, err := st.CompleteMultipart(ctx, ref, []storage.PartInfo{*part})
+if err != nil { return err }
+_ = info
 ```
 
 local 驱动的行为约定：
 
 - 分片会话元数据（`<BaseDir>/.multipart/<uploadID>/session.json`）与分片数据一起落盘，
   **进程重启后可继续上传**；
-- `CompleteMultipartUpload` 校验分片列表（非空、升序、去重、ETag 与上传时记录一致），
+- `CompleteMultipart` 校验分片列表（非空、升序、去重、ETag 与上传时记录一致），
   **先发布最终对象再清理分片**，发布失败可重试；
 - 超过 `MultipartTTL` 未完成的会话会被机会式回收（创建新会话时限频触发），
   应用也可主动清理：`st.(storage.MultipartCleaner).CleanupExpiredMultipart(ctx, ttl)`。
 
 ## local 驱动实现要点
 
-- **布局**：数据文件 `<BaseDir>/data/<bucket>/<key>`，元数据缓存 `<BaseDir>/meta/<bucket>/<sha1(key)>.json`，
-  分片数据 `<BaseDir>/.multipart/<uploadID>/part-000N`。
-- **元数据是缓存**：`ContentType` / `Metadata` / `ETag` / `LastModified` 以数据文件为准，
-  缓存丢失或损坏时按数据文件重建，对象不会凭空消失；重建时继承既有属性，不会被抹成默认值。
-- **同 bucket 拷贝优先硬链接**（内容去重不额外占空间），跨挂载点（`EXDEV`）自动回退为流式拷贝。
-- **按 key 的读写锁**采用引用计数回收，长时间运行不会无限增长。
-- **Range 请求**越界时立即关闭底层文件句柄，不泄漏 fd。
-- **文件写入**一律「临时文件 + rename」原子发布；`GetObject`/`HeadObject` 只读，不加写锁。
+- 对象位于 `<BaseDir>/data/<bucket>/<key>`。key 不允许空路径段、单独的点或双点路径段、反斜杠或尾部斜杠，允许 `a..txt`。
+- 写入、复制和合并先在数据目录外暂存，再通过 rename 发布。BaseDir 和数据目录需位于同一文件系统。同桶复制优先使用硬链接，失败时回退到流式复制。
+- 元数据缓存位于 `<BaseDir>/meta/<bucket>/<sha1(key)>.json`。新写入的数据另存 `.json.attrs`，缓存丢失或损坏时可恢复业务属性并重新计算 ETag 和大小。旧对象若没有属性文件，丢失缓存后无法恢复自定义属性。
+- 同一驱动实例按对象加锁，发布失败时尝试回滚元数据。多个文件的 rename 无法保证跨进程或掉电时的整体原子性。请勿让多个实例同时写同一根目录。
+- 分片可以并行传输。每次上传使用独立文件，按会话串行提交 `session.json`。重复上传以最后成功提交为准。完成或中止后的迟到提交会失败。读取时兼容旧版 `part-000N` 文件，新会话不宜回退到旧版本处理。
+- 合并时同步计算 ETag。复制和合并在读取之间检查 context 取消信号，阻塞中的单次 Read 需要底层 Reader 自行支持取消。
 
 ## 错误模型
 
@@ -232,10 +237,19 @@ local 驱动的行为约定：
 
 上层 `filestore` 的错误别名到这些变量，`errors.Is` 可跨包使用。
 
+S3 批量删除中断时，使用 `errors.As` 分别提取 `*storage.BulkDeleteError`（已知失败）和 `*storage.DeleteBatchError`。
+后者的 `Unknown` 是出错批次，`Pending` 是尚未提交的 key。重试前可先核对结果未知的对象。
+
 ## 测试
 
 ```bash
-go test ./storage/... 
+# 跳过读取 .env 后访问真实云端的测试
+go test -race -skip '^Test(Integration|PresignLive)$' ./storage/... ./filestore/...
+go test -race ./storage/driver/local
+go test ./storage/driver/local -run '^$' -bench . -benchmem
+
+# 包含真实云端读写和清理，仅使用专用测试桶
+go test ./storage/...
 ```
 
 local 驱动与云厂商共用同一份契约测试（`gtest/storagetest.RunCases` + `StorageCases()`）。

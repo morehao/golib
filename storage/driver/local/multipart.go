@@ -1,12 +1,13 @@
 package local
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,6 +35,7 @@ const sweepInterval = time.Minute
 
 // multipartStore 本地分片上传状态存储。
 type multipartStore struct {
+	sessions  *keyLocks              // serializes manifest commits, completion, abort and expiry per upload
 	baseDir   string                 // 分片临时文件根目录
 	ttl       time.Duration          // 会话存活时间，<=0 表示不自动回收
 	mu        sync.Mutex             // 保护 active / lastSweep
@@ -43,12 +45,13 @@ type multipartStore struct {
 
 // uploadMeta 单个分片上传的元数据，与 session.json 一一对应。
 type uploadMeta struct {
-	Bucket      string            `json:"bucket"`       // 存储桶名称
-	Key         string            `json:"key"`          // 对象 key
-	ContentType string            `json:"content_type"` // 对象 Content-Type
-	Metadata    map[string]string `json:"metadata"`     // 对象自定义元数据
-	CreatedAt   time.Time         `json:"created_at"`   // 上传创建时间
-	Parts       map[int]string    `json:"parts"`        // partNumber -> 分片 ETag（内容 MD5）
+	Files       map[int]string    `json:"files,omitempty"` // absent for legacy part-NNNN sessions
+	Bucket      string            `json:"bucket"`          // 存储桶名称
+	Key         string            `json:"key"`             // 对象 key
+	ContentType string            `json:"content_type"`    // 对象 Content-Type
+	Metadata    map[string]string `json:"metadata"`        // 对象自定义元数据
+	CreatedAt   time.Time         `json:"created_at"`      // 上传创建时间
+	Parts       map[int]string    `json:"parts"`           // partNumber -> 分片 ETag（内容 MD5）
 }
 
 func newMultipartStore(baseDir string, ttl time.Duration) *multipartStore {
@@ -56,9 +59,9 @@ func newMultipartStore(baseDir string, ttl time.Duration) *multipartStore {
 		ttl = defaultMultipartTTL
 	}
 	return &multipartStore{
-		baseDir: baseDir,
-		ttl:     ttl,
-		active:  make(map[string]*uploadMeta),
+		baseDir: baseDir, sessions: newKeyLocks(),
+		ttl:    ttl,
+		active: make(map[string]*uploadMeta),
 	}
 }
 
@@ -81,7 +84,7 @@ func (m *multipartStore) Create(bucket, key, contentType string, metadata map[st
 		Bucket:      bucket,
 		Key:         key,
 		ContentType: contentType,
-		Metadata:    metadata,
+		Metadata:    maps.Clone(metadata),
 		CreatedAt:   time.Now().UTC(),
 		Parts:       make(map[int]string),
 	}
@@ -102,15 +105,7 @@ func (m *multipartStore) saveSession(uploadID string, um *uploadMeta) error {
 	if err != nil {
 		return err
 	}
-	p := m.sessionPath(uploadID)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	return atomicWrite(m.sessionPath(uploadID), data)
 }
 
 // loadSession 从磁盘读取会话（内存未命中时使用），进程重启后仍可续传。
@@ -131,20 +126,27 @@ func (m *multipartStore) loadSession(uploadID string) (*uploadMeta, error) {
 
 // UploadMeta 返回会话元数据；内存未命中时回源磁盘。
 func (m *multipartStore) UploadMeta(uploadID string) *uploadMeta {
+	if !filepath.IsLocal(uploadID) || filepath.Base(uploadID) != uploadID || uploadID == "." {
+		return nil
+	}
 	m.mu.Lock()
-	um, ok := m.active[uploadID]
-	m.mu.Unlock()
-	if ok {
+	defer m.mu.Unlock()
+	if um := m.active[uploadID]; um != nil {
 		return um
 	}
 	loaded, err := m.loadSession(uploadID)
 	if err != nil {
 		return nil
 	}
-	m.mu.Lock()
 	m.active[uploadID] = loaded
-	m.mu.Unlock()
 	return loaded
+}
+
+func (um *uploadMeta) partName(n int) string {
+	if name := um.Files[n]; name != "" {
+		return filepath.Base(name)
+	}
+	return partFileName(n)
 }
 
 func (m *multipartStore) Validate(uploadID, bucket, key string) (*uploadMeta, error) {
@@ -167,43 +169,66 @@ func (m *multipartStore) Validate(uploadID, bucket, key string) (*uploadMeta, er
 // 恒为 0，那个分支既不可达也测不到。声明的 Size 改在 checkParts 里与实际
 // 文件大小对账 —— 那才是 size 真正已知且真正有用的时点。
 func (m *multipartStore) WritePart(uploadID string, partNum int, r io.Reader) (string, int64, error) {
-	p := filepath.Join(m.uploadDir(uploadID), partFileName(partNum))
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	return m.writePart(context.Background(), uploadID, partNum, r)
+}
+
+// 分片独立写入，通过原子替换会话记录一起提交文件名与 ETag。
+// 写入期间若会话已完成或中止，丢弃本次上传。
+func (m *multipartStore) writePart(ctx context.Context, id string, n int, r io.Reader) (string, int64, error) {
+	if m.UploadMeta(id) == nil {
+		return "", 0, storage.ErrMultipartAborted
+	}
+	dir := m.uploadDir(id)
+	f, err := os.CreateTemp(dir, partFileName(n)+"-*")
 	if err != nil {
 		return "", 0, err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			os.Remove(f.Name())
+		}
+	}()
 	h := md5.New()
-	written, cpErr := io.Copy(f, io.TeeReader(r, h))
-	if cpErr != nil {
-		f.Close()
-		_ = os.Remove(p) // 不留下半截分片，避免被误认为已上传
-		return "", 0, fmt.Errorf("write part %d: %w", partNum, cpErr)
+	size, err := copyStream(ctx, io.MultiWriter(f, h), r)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
 	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(p)
+	if err != nil {
 		return "", 0, err
 	}
-
 	etag := hex.EncodeToString(h.Sum(nil))
-	um := m.UploadMeta(uploadID)
+	unlock := m.sessions.Lock(id)
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
+	um := m.UploadMeta(id)
 	if um == nil {
 		return "", 0, storage.ErrMultipartAborted
 	}
-	m.mu.Lock()
-	if um.Parts == nil {
-		um.Parts = make(map[int]string)
+	next := *um
+	next.Parts = maps.Clone(um.Parts)
+	next.Files = maps.Clone(um.Files)
+	if next.Files == nil {
+		next.Files = make(map[int]string)
 	}
-	um.Parts[partNum] = etag
-	m.mu.Unlock()
-	if err := m.saveSession(uploadID, um); err != nil {
+	next.Files[n] = filepath.Base(f.Name())
+	next.Parts[n] = etag
+	if err := m.saveSession(id, &next); err != nil {
 		return "", 0, err
 	}
-	return etag, written, nil
+	committed = true
+	m.mu.Lock()
+	m.active[id] = &next
+	m.mu.Unlock()
+	_ = os.Remove(filepath.Join(dir, um.partName(n)))
+	return etag, size, nil
 }
 
 // checkParts 校验待合并分片列表：必须升序、去重、已上传，且客户端声明的 ETag
 // （如有）与上传时记录的一致。
-func (m *multipartStore) checkParts(uploadID string, parts []storage.PartInfo) (*uploadMeta, error) {
+func (m *multipartStore) checkParts(ctx context.Context, uploadID string, parts []storage.PartInfo) (*uploadMeta, error) {
 	um := m.UploadMeta(uploadID)
 	if um == nil {
 		return nil, storage.ErrMultipartAborted
@@ -213,6 +238,9 @@ func (m *multipartStore) checkParts(uploadID string, parts []storage.PartInfo) (
 	}
 	prev := int32(0)
 	for _, part := range parts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if part.PartNumber <= prev {
 			return nil, fmt.Errorf("%w: parts must be ascending and unique (part %d)", storage.ErrInvalidArgument, part.PartNumber)
 		}
@@ -229,7 +257,7 @@ func (m *multipartStore) checkParts(uploadID string, parts []storage.PartInfo) (
 		// Σ parts[i].Size 求和得出的，不校验就等于采信调用方声明值。
 		// Size == 0 表示调用方未声明，跳过（S3 路径同样无法校验）。
 		if part.Size > 0 {
-			fi, statErr := os.Stat(filepath.Join(m.uploadDir(uploadID), partFileName(int(part.PartNumber))))
+			fi, statErr := os.Stat(filepath.Join(m.uploadDir(uploadID), um.partName(int(part.PartNumber))))
 			if statErr != nil {
 				return nil, fmt.Errorf("%w: stat part %d: %v", storage.ErrInvalidArgument, part.PartNumber, statErr)
 			}
@@ -246,44 +274,49 @@ func (m *multipartStore) checkParts(uploadID string, parts []storage.PartInfo) (
 // 注意：本方法不删除分片目录与上传状态——发布（rename 到最终对象）成功后再调用
 // Cleanup，避免发布失败时把唯一的分片数据提前删掉。
 func (m *multipartStore) Merge(uploadID, dst string, parts []storage.PartInfo) error {
-	if _, err := m.checkParts(uploadID, parts); err != nil {
-		return err
-	}
+	_, err := m.merge(context.Background(), uploadID, dst, parts)
+	return err
+}
 
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+func (m *multipartStore) merge(ctx context.Context, uploadID, dst string, parts []storage.PartInfo) (string, error) {
+	um, err := m.checkParts(ctx, uploadID, parts)
 	if err != nil {
-		return err
+		return "", err
 	}
+	out, err := os.CreateTemp(filepath.Dir(dst), ".merge-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(out.Name())
+	h := md5.New()
+	w := io.MultiWriter(out, h)
+	buf := make([]byte, 64<<10)
 	for _, part := range parts {
-		in, err := os.Open(filepath.Join(m.uploadDir(uploadID), partFileName(int(part.PartNumber))))
+		in, err := os.Open(filepath.Join(m.uploadDir(uploadID), um.partName(int(part.PartNumber))))
 		if err != nil {
 			out.Close()
-			os.Remove(tmp)
-			if errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("missing multipart part %d", part.PartNumber)
-			}
-			return err
+			return "", fmt.Errorf("missing multipart part %d: %w", part.PartNumber, err)
 		}
-		if _, err := io.Copy(out, in); err != nil {
-			in.Close()
-			out.Close()
-			os.Remove(tmp)
-			return err
-		}
+		_, err = io.CopyBuffer(w, contextReader{ctx, in}, buf)
 		in.Close()
+		if err != nil {
+			out.Close()
+			return "", err
+		}
 	}
 	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return err
+		return "", err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(out.Name(), dst); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // ListParts 返回会话中已上传的分片（按分片号升序）。
 // 大小与时间取自分片文件本身：会话元数据只记录 ETag，若在此处凭空填 0，
 // 上层就无法用它做"分片是否达到 MinPartSize"的判断。
-func (m *multipartStore) ListParts(uploadID string) ([]storage.PartInfo, error) {
+func (m *multipartStore) ListParts(ctx context.Context, uploadID string) ([]storage.PartInfo, error) {
 	um := m.UploadMeta(uploadID)
 	if um == nil {
 		return nil, storage.ErrMultipartAborted
@@ -296,10 +329,17 @@ func (m *multipartStore) ListParts(uploadID string) ([]storage.PartInfo, error) 
 	sort.Ints(nums)
 	out := make([]storage.PartInfo, 0, len(nums))
 	for _, n := range nums {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		pi := storage.PartInfo{PartNumber: int32(n), ETag: um.Parts[n]}
-		if fi, err := os.Stat(filepath.Join(dir, partFileName(n))); err == nil {
+		if fi, err := os.Stat(filepath.Join(dir, um.partName(n))); err == nil {
 			pi.Size = fi.Size()
 			pi.LastModified = fi.ModTime().UTC()
+		} else if os.IsNotExist(err) {
+			continue
+		} else {
+			return nil, err
 		}
 		out = append(out, pi)
 	}
@@ -322,10 +362,15 @@ func (m *multipartStore) PartNumbers(uploadID string) []int {
 
 // Cleanup 删除分片目录与上传状态，在对象发布成功后调用。
 func (m *multipartStore) Cleanup(uploadID string) error {
+	// Evict after removing the manifest. An overlapping lookup must never
+	// reload a deleted session into the cache.
+	if err := os.RemoveAll(m.uploadDir(uploadID)); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	delete(m.active, uploadID)
 	m.mu.Unlock()
-	return os.RemoveAll(m.uploadDir(uploadID))
+	return nil
 }
 
 func (m *multipartStore) Abort(uploadID string) error {
@@ -350,6 +395,10 @@ func (m *multipartStore) sweepExpired() {
 // CleanupExpired 删除创建时间早于 now-ttl 的分片会话（含分片数据），返回回收数量。
 // 由驱动层在新会话创建时机会式调用，应用也可通过 storage.MultipartCleaner 显式触发。
 func (m *multipartStore) CleanupExpired(ttl time.Duration) (int, error) {
+	return m.cleanupExpired(context.Background(), ttl)
+}
+
+func (m *multipartStore) cleanupExpired(ctx context.Context, ttl time.Duration) (int, error) {
 	if ttl <= 0 {
 		ttl = m.ttl
 	}
@@ -369,6 +418,9 @@ func (m *multipartStore) CleanupExpired(ttl time.Duration) (int, error) {
 	removed := 0
 	var firstErr error
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return removed, err
+		}
 		if !e.IsDir() {
 			continue
 		}
@@ -384,7 +436,10 @@ func (m *multipartStore) CleanupExpired(ttl time.Duration) (int, error) {
 		if createdAt.IsZero() || createdAt.After(cutoff) {
 			continue
 		}
-		if err := m.Cleanup(id); err != nil {
+		unlock := m.sessions.Lock(id)
+		err := m.Cleanup(id)
+		unlock()
+		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}

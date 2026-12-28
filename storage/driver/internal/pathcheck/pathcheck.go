@@ -30,8 +30,10 @@ func ValidateKey(key string) error {
 	if strings.HasPrefix(key, "/") {
 		return fmt.Errorf("%w: key %q must not start with /", storage.ErrInvalidPath, key)
 	}
-	if strings.Contains(key, "..") {
-		return fmt.Errorf("%w: key %q must not contain ..", storage.ErrInvalidPath, key)
+	for segment := range strings.SplitSeq(key, "/") {
+		if segment == ".." {
+			return fmt.Errorf("%w: key %q must not contain a .. segment", storage.ErrInvalidPath, key)
+		}
 	}
 	if strings.Contains(key, "//") {
 		return fmt.Errorf("%w: key %q must not contain //", storage.ErrInvalidPath, key)
