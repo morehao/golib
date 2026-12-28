@@ -51,10 +51,6 @@ func Open(ctx context.Context, id string) (io.ReadCloser, *File, error) {
 	return Default().Open(ctx, id)
 }
 
-func FindByHash(ctx context.Context, contentHash string) (*File, bool, error) {
-	return Default().FindByHash(ctx, contentHash)
-}
-
 func Upload(ctx context.Context, req UploadRequest) (*File, error) {
 	return Default().Upload(ctx, req)
 }
@@ -75,29 +71,36 @@ func Delete(ctx context.Context, id string) error {
 	return Default().Delete(ctx, id)
 }
 
-func FindIDByStorageURI(ctx context.Context, storageURI string) (string, error) {
-	return Default().FindIDByStorageURI(ctx, storageURI)
+func Reuse(ctx context.Context, sourceFileID, name, scene string) (*File, error) {
+	return Default().Reuse(ctx, sourceFileID, name, scene)
 }
 
-func CreateMultipartUpload(ctx context.Context, req CreateMultipartUploadRequest) (*File, error) {
-	return Default().CreateMultipartUpload(ctx, req)
+func CreateUpload(ctx context.Context, req CreateUploadRequest) (*UploadTask, error) {
+	return Default().CreateUpload(ctx, req)
 }
 
-func PresignUploadPart(ctx context.Context, id string, partNum int32, opts ...PresignOption) (*storage.PresignedRequest, error) {
-	return Default().PresignUploadPart(ctx, id, partNum, opts...)
+func GetUpload(ctx context.Context, id string) (*UploadTask, error) {
+	return Default().GetUpload(ctx, id)
 }
 
-func CompleteMultipartUpload(ctx context.Context, req CompleteMultipartUploadRequest) (*File, error) {
-	return Default().CompleteMultipartUpload(ctx, req)
+func PresignPut(ctx context.Context, uploadID string, opts ...PresignOption) (*storage.PresignedRequest, error) {
+	return Default().PresignPut(ctx, uploadID, opts...)
 }
 
-// ListParts 列出分片上传会话中已成功上传的分片。
-func ListParts(ctx context.Context, id string, opts ...storage.ListPartsOption) (*storage.ListPartsOutput, error) {
-	return Default().ListParts(ctx, id, opts...)
+func PresignUploadPart(ctx context.Context, uploadID string, partNum int32, opts ...PresignOption) (*storage.PresignedRequest, error) {
+	return Default().PresignUploadPart(ctx, uploadID, partNum, opts...)
 }
 
-func AbortMultipartUpload(ctx context.Context, id string) error {
-	return Default().AbortMultipartUpload(ctx, id)
+func ListParts(ctx context.Context, uploadID string, opts ...storage.ListPartsOption) (*storage.ListPartsOutput, error) {
+	return Default().ListParts(ctx, uploadID, opts...)
+}
+
+func CompleteUpload(ctx context.Context, req CompleteUploadRequest) (*File, error) {
+	return Default().CompleteUpload(ctx, req)
+}
+
+func AbortUpload(ctx context.Context, uploadID string) error {
+	return Default().AbortUpload(ctx, uploadID)
 }
 
 func HandlePresignedPut(ctx context.Context, bucket, key string, body io.Reader, contentType string) (*storage.PutObjectResult, error) {
@@ -111,22 +114,4 @@ func HandlePresignedUploadPart(ctx context.Context, bucket, key, uploadID string
 
 func HandlePresignedGet(ctx context.Context, bucket, key string) (*storage.GetObjectResult, error) {
 	return Default().HandlePresignedGet(ctx, bucket, key)
-}
-
-// PresignPut 为自选 key 签发预签名 PUT URL（包级单例入口）。
-func PresignPut(ctx context.Context, bucket, key string, opts ...PresignOption) (*storage.PresignedRequest, error) {
-	return Default().PresignPut(ctx, bucket, key, opts...)
-}
-
-// RecordUploaded 用已在 storage 的对象登记一条 core_file（包级单例入口）。
-func RecordUploaded(ctx context.Context, req RecordUploadedRequest) (*File, error) {
-	return Default().RecordUploaded(ctx, req)
-}
-
-func ExistsByHash(ctx context.Context, hash string) (bool, error) {
-	return Default().ExistsByHash(ctx, hash)
-}
-
-func UploadByHash(ctx context.Context, req UploadByHashRequest) (*File, bool, error) {
-	return Default().UploadByHash(ctx, req)
 }

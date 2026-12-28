@@ -84,7 +84,7 @@ func handleDelete(fs *filestore.Store) gin.HandlerFunc {
 		}
 
 		if err := fs.Delete(c.Request.Context(), uri.ID); err != nil {
-			// DELETE 语义幂等：记录本就不存在时按成功处理（重复删除不报错）
+			// DELETE 语义幂等：记录不存在时按成功处理
 			if errors.Is(err, filestore.ErrFileNotFound) {
 				gincontext.Success(c, nil)
 				return
@@ -98,7 +98,7 @@ func handleDelete(fs *filestore.Store) gin.HandlerFunc {
 }
 
 // @Tags 文件
-// @Summary 重定向获取文件URL（路径参数形式）
+// @Summary 重定向获取文件URL
 // @Produce application/json
 // @Param id path string true "文件ID"
 // @Success 302 {string} string "重定向到文件URL"
@@ -114,30 +114,6 @@ func handleRedirectByID(fs *filestore.Store) gin.HandlerFunc {
 	}
 }
 
-// @Tags 文件
-// @Summary 重定向获取文件URL（query 形式，兼容 storage_uri/file_id 场景）
-// @Produce application/json
-// @Param file_id query string false "文件ID"
-// @Param storage_uri query string false "存储URI"
-// @Success 302 {string} string "重定向到文件URL"
-// @Router /files/redirect [get]
-func handleRedirectByQuery(fs *filestore.Store) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		var req getFileQueryRequest
-		if err := c.ShouldBindQuery(&req); err != nil {
-			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
-			return
-		}
-		fileID, err := resolveFileID(c, fs, req)
-		if err != nil {
-			gincontext.Fail(c, err)
-			return
-		}
-		redirectToFileURL(c, fs, fileID)
-	}
-}
-
-// redirectToFileURL 按文件ID生成预签名URL并 302 重定向
 func redirectToFileURL(c *gin.Context, fs *filestore.Store, fileID string) {
 	presigned, err := fs.PresignGet(c.Request.Context(), fileID)
 	if err != nil {
@@ -148,7 +124,7 @@ func redirectToFileURL(c *gin.Context, fs *filestore.Store, fileID string) {
 }
 
 // @Tags 文件
-// @Summary 直接获取文件内容（路径参数形式，仅 local storage 有效）
+// @Summary 直接获取文件内容（仅 local storage 有效）
 // @Produce application/octet-stream
 // @Param id path string true "文件ID"
 // @Success 200 {file} file "文件内容"
@@ -161,29 +137,6 @@ func handleServeByID(fs *filestore.Store) gin.HandlerFunc {
 			return
 		}
 		serveFileByID(c, fs, uri.ID)
-	}
-}
-
-// @Tags 文件
-// @Summary 直接获取文件内容（query 形式，兼容 storage_uri/file_id 场景，仅 local storage 有效）
-// @Produce application/octet-stream
-// @Param file_id query string false "文件ID"
-// @Param storage_uri query string false "存储URI"
-// @Success 200 {file} file "文件内容"
-// @Router /files/serve [get]
-func handleServeByQuery(fs *filestore.Store) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		var req getFileQueryRequest
-		if err := c.ShouldBindQuery(&req); err != nil {
-			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
-			return
-		}
-		fileID, err := resolveFileID(c, fs, req)
-		if err != nil {
-			gincontext.Fail(c, err)
-			return
-		}
-		serveFileByID(c, fs, fileID)
 	}
 }
 
@@ -212,38 +165,15 @@ func serveFileByID(c *gin.Context, fs *filestore.Store, fileID string) {
 	}
 }
 
-// -- helpers --
-
-func resolveFileID(c *gin.Context, fs *filestore.Store, req getFileQueryRequest) (string, error) {
-	if req.FileID != "" {
-		return req.FileID, nil
-	}
-	if req.StorageURI != "" {
-		return fs.FindIDByStorageURI(c.Request.Context(), req.StorageURI)
-	}
-	return "", fmt.Errorf("file_id or storage_uri is required")
-}
-
-func toFileRecordResp(detail *filestore.File) *fileRecordResponse {
-	return &fileRecordResponse{
-		FileID:   detail.ID,
-		Name:     detail.Name,
-		MimeType: detail.MimeType,
-		Status:   string(detail.Status),
-	}
-}
-
 func toFileResp(detail *filestore.File) *fileDetailResponse {
 	return &fileDetailResponse{
-		FileID:            detail.ID,
-		ContentHash:       detail.ContentHash,
-		Name:              detail.Name,
-		Size:              detail.Size,
-		MimeType:          detail.MimeType,
-		StorageURI:        detail.StorageURI,
-		MultipartUploadID: detail.MultipartUploadID,
-		Status:            string(detail.Status),
-		CreatedAt:         detail.CreatedAt.Format(time.RFC3339),
-		UpdatedAt:         detail.UpdatedAt.Format(time.RFC3339),
+		FileID:      detail.ID,
+		ContentHash: detail.ContentHash,
+		Name:        detail.Name,
+		Scene:       detail.Scene,
+		Size:        detail.Size,
+		MimeType:    detail.MimeType,
+		CreatedAt:   detail.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:   detail.UpdatedAt.Format(time.RFC3339),
 	}
 }

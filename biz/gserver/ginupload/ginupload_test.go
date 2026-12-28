@@ -2,1259 +2,352 @@ package ginupload
 
 import (
 	"bytes"
-	"context"
-	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
+	"net/url"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/morehao/golib/biz/gserver/ginserver"
 	"github.com/morehao/golib/dbaccess/dbgorm/driver/sqlite"
 	"github.com/morehao/golib/dbaccess/gormplugin"
 	"github.com/morehao/golib/filestore"
 	"github.com/morehao/golib/storage"
+	_ "github.com/morehao/golib/storage/driver/local"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
 
-// --- test constants & mocks ---
-
 const (
-	testAppName   = "ginupload"
-	testVersion   = "v1"
-	testAPIPrefix = "/v1/ginupload"
-	// testAppID 是直接调用组件 API 的用例所用的测试业务线标识（testAppContext 使用）。
-	testAppID = "test-app"
+	testAPIPrefix  = "/v1/ginupload"
+	testAppID      = "test-app"
+	testSignSecret = "ginupload-test-secret"
+	testBucket     = "testbucket"
 )
 
-var bg = context.Background()
-
-// testAppContext 返回带测试 app 的 context，仅供直接调用组件 API 的用例以及
-// opt-in 隔离演示使用；默认非隔离路径用 bg 即可。保留以简化既有调用点。
-func testAppContext() context.Context { return gormplugin.WithApp(context.Background(), testAppID) }
-
-type mockStorage struct {
-	storage.Storage
-	// listPartsOut 是 ListParts 的返回值（nil 时返回空列表）。
-	listPartsOut *storage.ListPartsOutput
-}
-
-var _ storage.PathBuilder = (*storage.LocalPathBuilder)(nil)
-
-func (m *mockStorage) PathBuilder() storage.PathBuilder {
-	return &storage.LocalPathBuilder{}
-}
-
-func (m *mockStorage) GetObject(_ context.Context, _ string, key string, _ ...storage.GetOption) (*storage.GetObjectResult, error) {
-	return &storage.GetObjectResult{
-		Body: io.NopCloser(bytes.NewReader([]byte("mock file content: " + key))),
-	}, nil
-}
-
-func (m *mockStorage) PutObject(_ context.Context, _ string, _ string, reader io.Reader, _ ...storage.PutOption) (*storage.PutObjectResult, error) {
-	_, _ = io.Copy(io.Discard, reader)
-	return &storage.PutObjectResult{
-		ObjectInfo: storage.ObjectInfo{
-			Bucket:      "test-bucket",
-			Key:         "uploads/file.txt",
-			Size:        100,
-			ContentType: "text/plain",
-		},
-	}, nil
-}
-
-func (m *mockStorage) DeleteObject(_ context.Context, _ string, _ string) error { return nil }
-
-// CopyObject 支撑「暂存对象提升为最终对象」的流式上传路径（mock 只需可调用）。
-func (m *mockStorage) CopyObject(_ context.Context, _, _, _, _ string) error { return nil }
-
-func (m *mockStorage) CreateMultipart(_ context.Context, _ string, _ string, _ storage.CreateMultipartInput) (string, error) {
-	return "mock-upload-id", nil
-}
-
-func (m *mockStorage) ListParts(_ context.Context, _ storage.MultipartRef, _ ...storage.ListPartsOption) (*storage.ListPartsOutput, error) {
-	if m.listPartsOut != nil {
-		return m.listPartsOut, nil
-	}
-	return &storage.ListPartsOutput{}, nil
-}
-
-func (m *mockStorage) CompleteMultipart(_ context.Context, _ storage.MultipartRef, _ []storage.PartInfo) (*storage.ObjectInfo, error) {
-	return &storage.ObjectInfo{}, nil
-}
-
-func (m *mockStorage) AbortMultipart(_ context.Context, _ storage.MultipartRef) error { return nil }
-
-// mockSignedHeaders 模拟 SigV4 纳入签名的头：HTTP 层必须原样透传给前端。
-var mockSignedHeaders = http.Header{"X-Amz-Meta-Origin": {"ginupload-test"}}
-
-func (m *mockStorage) PresignGetObject(_ context.Context, _ string, key string, expires time.Duration, _ ...storage.GetOption) (*storage.PresignedRequest, error) {
-	return &storage.PresignedRequest{
-		Method:  http.MethodGet,
-		URL:     fmt.Sprintf("https://presign.example.com/%s?expires=%s", key, expires),
-		Headers: mockSignedHeaders,
-	}, nil
-}
-
-func (m *mockStorage) PresignPutObject(_ context.Context, _ string, key string, expires time.Duration, _ ...storage.PutOption) (*storage.PresignedRequest, error) {
-	return &storage.PresignedRequest{
-		Method:  http.MethodPut,
-		URL:     fmt.Sprintf("https://presign.example.com/%s?expires=%s", key, expires),
-		Headers: mockSignedHeaders,
-	}, nil
-}
-
-func (m *mockStorage) PresignUploadPartObject(_ context.Context, ref storage.MultipartRef, number int32, expires time.Duration, _ ...storage.PutOption) (*storage.PresignedRequest, error) {
-	return &storage.PresignedRequest{
-		Method: http.MethodPut,
-		URL: fmt.Sprintf("https://presign.example.com/%s?upload_id=%s&part_number=%d&expires=%s",
-			ref.Key, ref.UploadID, number, expires),
-		Headers: mockSignedHeaders,
-	}, nil
-}
-
-func (m *mockStorage) Caps() storage.Caps { return storage.Caps{Multipart: true, ListParts: true} }
-
-type failingMockStorage struct{ storage.Storage }
-
-func (m *failingMockStorage) PutObject(_ context.Context, _ string, _ string, _ io.Reader, _ ...storage.PutOption) (*storage.PutObjectResult, error) {
-	return nil, io.ErrUnexpectedEOF
-}
-
-func (m *failingMockStorage) PathBuilder() storage.PathBuilder {
-	return &storage.LocalPathBuilder{}
-}
-
-func (m *failingMockStorage) GetObject(_ context.Context, _ string, key string, _ ...storage.GetOption) (*storage.GetObjectResult, error) {
-	return &storage.GetObjectResult{
-		Body: io.NopCloser(bytes.NewReader([]byte("mock file content: " + key))),
-	}, nil
-}
-
-type failingPutMockStorage struct{ storage.Storage }
-
-var _ storage.PathBuilder = (*storage.LocalPathBuilder)(nil)
-
-func (m *failingPutMockStorage) PutObject(_ context.Context, _ string, _ string, _ io.Reader, _ ...storage.PutOption) (*storage.PutObjectResult, error) {
-	return nil, io.ErrUnexpectedEOF
-}
-
-func (m *failingPutMockStorage) GetObject(_ context.Context, _ string, key string, _ ...storage.GetOption) (*storage.GetObjectResult, error) {
-	return &storage.GetObjectResult{
-		Body: io.NopCloser(bytes.NewReader([]byte("mock file content: " + key))),
-	}, nil
-}
-
-func (m *failingPutMockStorage) PathBuilder() storage.PathBuilder {
-	return &storage.LocalPathBuilder{}
-}
-
-// --- helpers ---
-
-func newTestStore(t *testing.T) *filestore.Store {
+// newTestRouter 构造一个基于真实 local driver 的 HTTP 路由。
+func newTestRouter(t *testing.T, appScope bool) (*gin.Engine, *filestore.Store) {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open("sqlite://:memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	fs, err := filestore.New(db, &mockStorage{}, "test-bucket")
+	st, err := storage.New(storage.DriverLocal, storage.Config{
+		BaseDir:    t.TempDir(),
+		BaseURL:    "http://127.0.0.1:0" + testAPIPrefix + "/objects",
+		SignSecret: testSignSecret,
+	})
 	require.NoError(t, err)
-	return fs
-}
+	opts := []filestore.StoreOption{filestore.WithSignSecret(testSignSecret)}
+	if appScope {
+		opts = append(opts, filestore.WithAppScope())
+	}
+	fs, err := filestore.New(db, st, testBucket, opts...)
+	require.NoError(t, err)
 
-// setupRouter 通过 ginserver 顶层分组搭建路由（前缀 /v1/ginupload），
-// 不再手写 /api/v1，见 docs/router-style.md §3.7。
-func setupRouter(fs *filestore.Store) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	groups := ginserver.NewRouterGroups(r, testAppName, []ginserver.VersionGroup{{Version: testVersion}})
-	Register(groups.MustGetGroup(testVersion), fs)
+	if appScope {
+		r.Use(func(c *gin.Context) {
+			app := c.GetHeader("X-Test-App")
+			if app == "" {
+				app = testAppID
+			}
+			c.Request = c.Request.WithContext(gormplugin.WithApp(c.Request.Context(), app))
+			c.Next()
+		})
+	}
+	Register(r.Group(testAPIPrefix), fs)
+	return r, fs
+}
+
+type apiResp struct {
+	Code int             `json:"code"`
+	Msg  string          `json:"msg"`
+	Data json.RawMessage `json:"data"`
+}
+
+func decode(t *testing.T, w *httptest.ResponseRecorder) apiResp {
+	t.Helper()
+	var r apiResp
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &r))
 	return r
 }
 
-func doReq(method string, router *gin.Engine, path string, body any) *httptest.ResponseRecorder {
+func doJSON(t *testing.T, router *gin.Engine, method, path, app string, body any) *httptest.ResponseRecorder {
+	t.Helper()
 	var buf bytes.Buffer
 	if body != nil {
-		_ = json.NewEncoder(&buf).Encode(body)
+		require.NoError(t, json.NewEncoder(&buf).Encode(body))
 	}
-	w := httptest.NewRecorder()
-	req, _ := http.NewRequest(method, path, &buf)
+	req, err := http.NewRequest(method, path, &buf)
+	require.NoError(t, err)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if app != "" {
+		req.Header.Set("X-Test-App", app)
+	}
+	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 	return w
 }
 
-func postJSON(router *gin.Engine, path string, body any) *httptest.ResponseRecorder {
-	return doReq(http.MethodPost, router, path, body)
-}
-
-func getReq(router *gin.Engine, path string) *httptest.ResponseRecorder {
-	return doReq(http.MethodGet, router, path, nil)
-}
-
-func deleteReq(router *gin.Engine, path string) *httptest.ResponseRecorder {
-	return doReq(http.MethodDelete, router, path, nil)
-}
-
-func postForm(router *gin.Engine, path string, data map[string]string, fileField, fileName, fileContent string) *httptest.ResponseRecorder {
+func postForm(t *testing.T, router *gin.Engine, path, app, fileName, content, contentHash string) *httptest.ResponseRecorder {
+	t.Helper()
 	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
-	if fileField != "" {
-		part, _ := w.CreateFormFile(fileField, fileName)
-		_, _ = part.Write([]byte(fileContent))
+	mw := multipart.NewWriter(&buf)
+	part, err := mw.CreateFormFile("file", fileName)
+	require.NoError(t, err)
+	_, err = part.Write([]byte(content))
+	require.NoError(t, err)
+	if contentHash != "" {
+		require.NoError(t, mw.WriteField("content_hash", contentHash))
 	}
-	for k, v := range data {
-		_ = w.WriteField(k, v)
+	require.NoError(t, mw.Close())
+
+	req, err := http.NewRequest(http.MethodPost, path, &buf)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if app != "" {
+		req.Header.Set("X-Test-App", app)
 	}
-	w.Close()
-
-	req, _ := http.NewRequest("POST", path, &buf)
-	req.Header.Set("Content-Type", w.FormDataContentType())
-	resp := httptest.NewRecorder()
-	router.ServeHTTP(resp, req)
-	return resp
-}
-
-// --- tests ---
-
-func TestHandleUpload(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	t.Run("success with content hash", func(t *testing.T) {
-		w := postForm(router, testAPIPrefix+"/files", map[string]string{"content_hash": "custom-fp"}, "file", "test.txt", "data")
-		require.Equal(t, 200, w.Code)
-
-		var resp struct {
-			Code int                `json:"code"`
-			Data fileRecordResponse `json:"data"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.Equal(t, 0, resp.Code)
-		require.NotZero(t, resp.Data.FileID)
-	})
-
-	t.Run("missing content hash", func(t *testing.T) {
-		w := postForm(router, testAPIPrefix+"/files", nil, "file", "test.txt", "data")
-		require.Equal(t, 200, w.Code)
-
-		var resp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.NotEqual(t, 0, resp.Code)
-		require.Contains(t, resp.Msg, "required")
-	})
-
-	t.Run("missing file", func(t *testing.T) {
-		w := postForm(router, testAPIPrefix+"/files", nil, "", "", "")
-		require.Equal(t, 200, w.Code)
-
-		var resp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.NotEqual(t, 0, resp.Code)
-		require.Contains(t, resp.Msg, "required")
-	})
-}
-
-// seedUpload 用 Upload 造一条已完成的上传记录，供前置数据使用。
-// reader 长度与 size 一致，保证落库 size 等于声明值。
-func seedUpload(t *testing.T, fs *filestore.Store, hash, name string, size int64) *filestore.File {
-	t.Helper()
-	detail, err := fs.Upload(testAppContext(), filestore.UploadRequest{
-		ContentHash: hash,
-		Name:        name,
-		Size:        size,
-		Reader:      strings.NewReader(strings.Repeat("x", int(size))),
-	})
-	require.NoError(t, err)
-	return detail
-}
-
-func TestHandleExistsByHash(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	// pre-seed a file with known content hash
-	_ = seedUpload(t, fs, "fp-exist", "exist.txt", 100)
-
-	t.Run("exists", func(t *testing.T) {
-		w := postJSON(router, testAPIPrefix+"/files/exists-by-hash", existsByHashRequest{ContentHash: "fp-exist"})
-		require.Equal(t, 200, w.Code)
-
-		var resp struct {
-			Code int                  `json:"code"`
-			Data existsByHashResponse `json:"data"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.Equal(t, 0, resp.Code)
-		require.True(t, resp.Data.Exists)
-		require.NotContains(t, w.Body.String(), `"file"`)
-	})
-
-	t.Run("not exists", func(t *testing.T) {
-		w := postJSON(router, testAPIPrefix+"/files/exists-by-hash", existsByHashRequest{ContentHash: "fp-none"})
-		require.Equal(t, 200, w.Code)
-
-		var resp struct {
-			Code int                  `json:"code"`
-			Data existsByHashResponse `json:"data"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.Equal(t, 0, resp.Code)
-		require.False(t, resp.Data.Exists)
-		require.NotContains(t, w.Body.String(), `"file"`)
-	})
-
-	t.Run("missing content hash", func(t *testing.T) {
-		w := postJSON(router, testAPIPrefix+"/files/exists-by-hash", existsByHashRequest{})
-		require.Equal(t, 200, w.Code)
-
-		var resp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.NotEqual(t, 0, resp.Code)
-		require.Contains(t, resp.Msg, "failed on the 'required' tag")
-	})
-}
-
-func TestHandleCreateMultipartUpload(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	req := createMultipartRequest{
-		ContentHash: "mp-fp",
-		Name:        "large.mp4",
-		Size:        10485760,
-		MimeType:    "video/mp4",
-	}
-	w := postJSON(router, testAPIPrefix+"/files/multipart", req)
-	require.Equal(t, 200, w.Code)
-
-	var resp struct {
-		Code int                     `json:"code"`
-		Data createMultipartResponse `json:"data"`
-	}
-	err := json.Unmarshal(w.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	require.Equal(t, 0, resp.Code)
-	require.NotEmpty(t, resp.Data.MultipartUploadID)
-	require.NotZero(t, resp.Data.FileID)
-	require.Contains(t, w.Body.String(), `"multipart_upload_id"`)
-	require.NotContains(t, w.Body.String(), `"upload_id"`)
-	w = postJSON(router, testAPIPrefix+"/files/multipart", req)
-	require.Equal(t, http.StatusConflict, w.Code)
-	w = postJSON(router, testAPIPrefix+"/files/exists-by-hash", existsByHashRequest{ContentHash: req.ContentHash})
-	require.Contains(t, w.Body.String(), `"exists":false`)
-}
-
-func TestHandleCreateMultipartUpload_Dedup(t *testing.T) {
-	fs := newTestStore(t)
-	// pre-seed a completed file with same content hash
-	_ = seedUpload(t, fs, "existing-fp", "existing.txt", 100)
-
-	router := setupRouter(fs)
-	req := createMultipartRequest{
-		ContentHash: "existing-fp",
-		Name:        "new.mp4",
-		Size:        999999,
-	}
-	w := postJSON(router, testAPIPrefix+"/files/multipart", req)
-	// 去重命中：返回 409（内容已存在），且绝不创建分片会话。
-	require.Equal(t, http.StatusConflict, w.Code)
-
-	var resp struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-	}
-	err := json.Unmarshal(w.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	require.NotEqual(t, 0, resp.Code)
-	require.Contains(t, resp.Msg, "content already exists")
-}
-
-// TestHandleListParts GET /files/:id/parts 返回分片列表与 is_truncated。
-func TestHandleListParts(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("sqlite://:memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	mock := &mockStorage{listPartsOut: &storage.ListPartsOutput{
-		Parts: []storage.PartInfo{
-			{PartNumber: 1, ETag: "etag-1"},
-			{PartNumber: 2, ETag: "etag-2"},
-		},
-		IsTruncated:          true,
-		NextPartNumberMarker: 2,
-	}}
-	fs, err := filestore.New(db, mock, "test-bucket")
-	require.NoError(t, err)
-	router := setupRouter(fs)
-
-	detail, err := fs.CreateMultipartUpload(testAppContext(), filestore.CreateMultipartUploadRequest{
-		ContentHash: "parts-fp",
-		Name:        "parts.mp4",
-		Size:        1000,
-	})
-	require.NoError(t, err)
-
-	w := getReq(router, fmt.Sprintf("%s/files/%s/parts", testAPIPrefix, detail.ID))
-	require.Equal(t, 200, w.Code)
-
-	var resp struct {
-		Code int               `json:"code"`
-		Msg  string            `json:"msg"`
-		Data listPartsResponse `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	require.Equal(t, 0, resp.Code, resp.Msg)
-	require.Len(t, resp.Data.Parts, 2)
-	require.Equal(t, 1, resp.Data.Parts[0].PartNumber)
-	require.Equal(t, "etag-1", resp.Data.Parts[0].ETag)
-	require.True(t, resp.Data.IsTruncated)
-	require.Equal(t, int32(2), resp.Data.NextPartNumberMarker)
-}
-
-// TestCreateMultipartRequest_HasNoStoragePath 编译期事实：该 DTO 已无 StoragePath 字段。
-// 上面的字面量构造不出现该字段即已证明；这里再用 JSON 序列化做一次运行时加固。
-func TestCreateMultipartRequest_HasNoStoragePath(t *testing.T) {
-	raw, err := json.Marshal(createMultipartRequest{ContentHash: "h", Name: "n", Size: 1, MimeType: "m"})
-	require.NoError(t, err)
-	require.NotContains(t, string(raw), "storage_path")
-}
-
-func TestHandlePresignUploadPart(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	// init first
-	detail, err := fs.CreateMultipartUpload(testAppContext(), filestore.CreateMultipartUploadRequest{
-		ContentHash: "presign-fp",
-		Name:        "test.mp4",
-		Size:        1000,
-	})
-	require.NoError(t, err)
-
-	w := postJSON(router, fmt.Sprintf("%s/files/multipart/%s/parts", testAPIPrefix, detail.ID), presignPartRequest{
-		PartNumber: 1,
-	})
-	require.Equal(t, 200, w.Code)
-
-	var resp struct {
-		Code int                `json:"code"`
-		Data presignURLResponse `json:"data"`
-	}
-	err = json.Unmarshal(w.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	require.Equal(t, 0, resp.Code)
-	require.Contains(t, resp.Data.URL, "presign.example.com")
-	// 回归：SigV4 覆盖的 Headers 必须原样序列化给前端，否则客户端直传会 SignatureDoesNotMatch。
-	require.Equal(t, http.MethodPut, resp.Data.Method)
-	require.NotNil(t, resp.Data.Headers)
-	require.Equal(t, "ginupload-test", resp.Data.Headers.Get("X-Amz-Meta-Origin"))
-}
-
-func TestHandlePresignUploadPart_NotFound(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	w := postJSON(router, testAPIPrefix+"/files/multipart/999/parts", presignPartRequest{
-		PartNumber: 1,
-	})
-	require.Equal(t, 200, w.Code)
-
-	var resp struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-	}
-	err := json.Unmarshal(w.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	require.NotEqual(t, 0, resp.Code)
-	require.Contains(t, resp.Msg, "file not found")
-}
-
-func TestHandleCompleteMultipartUpload(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	detail, err := fs.CreateMultipartUpload(testAppContext(), filestore.CreateMultipartUploadRequest{
-		ContentHash: "complete-fp",
-		Name:        "test.mp4",
-		Size:        1000,
-	})
-	require.NoError(t, err)
-
-	req := completeMultipartRequest{
-		Parts: []uploadPart{
-			{PartNumber: 1, ETag: "etag-1"},
-			{PartNumber: 2, ETag: "etag-2"},
-		},
-	}
-	w := postJSON(router, fmt.Sprintf("%s/files/multipart/%s/complete", testAPIPrefix, detail.ID), req)
-	require.Equal(t, 200, w.Code)
-
-	var resp struct {
-		Code int                `json:"code"`
-		Data fileRecordResponse `json:"data"`
-	}
-	err = json.Unmarshal(w.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	require.Equal(t, 0, resp.Code)
-	require.Equal(t, "completed", resp.Data.Status)
-}
-
-func TestHandleCompleteMultipartUpload_NotFound(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	w := postJSON(router, testAPIPrefix+"/files/multipart/999/complete", completeMultipartRequest{})
-	require.Equal(t, 200, w.Code)
-
-	var resp struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-	}
-	err := json.Unmarshal(w.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	require.NotEqual(t, 0, resp.Code)
-	require.Contains(t, resp.Msg, "file not found")
-}
-
-func TestHandleAbortMultipartUpload(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	detail, err := fs.CreateMultipartUpload(testAppContext(), filestore.CreateMultipartUploadRequest{
-		ContentHash: "abort-fp",
-		Name:        "test.mp4",
-		Size:        1000,
-	})
-	require.NoError(t, err)
-
-	w := deleteReq(router, fmt.Sprintf("%s/files/multipart/%s", testAPIPrefix, detail.ID))
-	require.Equal(t, 200, w.Code)
-
-	var resp struct {
-		Code int `json:"code"`
-	}
-	err = json.Unmarshal(w.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	require.Equal(t, 0, resp.Code)
-
-	// verify status changed
-	updated, err := fs.Get(testAppContext(), detail.ID)
-	require.NoError(t, err)
-	require.Equal(t, filestore.FileStatusAborted, updated.Status)
-}
-
-func TestHandleGetDetail(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	detail, err := fs.Upload(testAppContext(), filestore.UploadRequest{
-		ContentHash: "rec-fp",
-		Name:        "rec.txt",
-		Size:        100,
-		MimeType:    "text/plain",
-		Reader:      strings.NewReader(strings.Repeat("x", 100)),
-	})
-	require.NoError(t, err)
-
-	t.Run("found", func(t *testing.T) {
-		w := getReq(router, fmt.Sprintf("%s/files/%s", testAPIPrefix, detail.ID))
-		require.Equal(t, 200, w.Code)
-
-		var resp struct {
-			Code int                `json:"code"`
-			Data fileDetailResponse `json:"data"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.Equal(t, 0, resp.Code)
-		require.Equal(t, detail.ID, resp.Data.FileID)
-		require.Equal(t, "rec.txt", resp.Data.Name)
-	})
-
-	t.Run("not found", func(t *testing.T) {
-		w := getReq(router, testAPIPrefix+"/files/99999")
-		require.Equal(t, 200, w.Code)
-
-		var resp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.NotEqual(t, 0, resp.Code)
-		require.Contains(t, resp.Msg, "file not found")
-	})
-}
-
-func TestHandlePresignGet(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	detail, err := fs.Upload(testAppContext(), filestore.UploadRequest{
-		ContentHash: "dl-fp",
-		Name:        "download.txt",
-		Size:        100,
-		MimeType:    "text/plain",
-		Reader:      strings.NewReader(strings.Repeat("x", 100)),
-	})
-	require.NoError(t, err)
-
-	w := postJSON(router, fmt.Sprintf("%s/files/%s/presign-url", testAPIPrefix, detail.ID), nil)
-	require.Equal(t, 200, w.Code)
-
-	var resp struct {
-		Code int                `json:"code"`
-		Data presignURLResponse `json:"data"`
-	}
-	err = json.Unmarshal(w.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	require.Equal(t, 0, resp.Code)
-	_, _, objectKey, err := storage.ParseURI(detail.StorageURI)
-	require.NoError(t, err)
-	require.Contains(t, resp.Data.URL, "presign.example.com")
-	require.Contains(t, resp.Data.URL, objectKey)
-	// 回归：预签名响应必须带 Method 与 Headers，不能只给 URL。
-	require.Equal(t, http.MethodGet, resp.Data.Method)
-	require.NotNil(t, resp.Data.Headers)
-	require.Equal(t, "ginupload-test", resp.Data.Headers.Get("X-Amz-Meta-Origin"))
-}
-
-func TestHandlePresignGet_NotFound(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	w := postJSON(router, testAPIPrefix+"/files/999/presign-url", nil)
-	require.Equal(t, 200, w.Code)
-
-	var resp struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-	}
-	err := json.Unmarshal(w.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	require.NotEqual(t, 0, resp.Code)
-	require.Contains(t, resp.Msg, "file not found")
-}
-
-func TestHandleDelete(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	detail := seedUpload(t, fs, "detail-fp", "del.txt", 10)
-
-	w := deleteReq(router, fmt.Sprintf("%s/files/%s", testAPIPrefix, detail.ID))
-	require.Equal(t, 200, w.Code)
-
-	var resp struct {
-		Code int `json:"code"`
-	}
-	err := json.Unmarshal(w.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	require.Equal(t, 0, resp.Code)
-
-	// verify deleted
-	_, err = fs.Get(testAppContext(), detail.ID)
-	require.Error(t, err)
-}
-
-func TestHandleDelete_NotFound(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	// Delete 对不存在的记录是幂等成功（软删除无行可删，不报错）
-	w := deleteReq(router, testAPIPrefix+"/files/999")
-	require.Equal(t, 200, w.Code)
-
-	var resp struct {
-		Code int `json:"code"`
-	}
-	err := json.Unmarshal(w.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	require.Equal(t, 0, resp.Code)
-}
-
-func TestHandleUpload_StorageFailure(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("sqlite://:memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	fs, err := filestore.New(db, &failingMockStorage{}, "test-bucket")
-	require.NoError(t, err)
-
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	groups := ginserver.NewRouterGroups(r, testAppName, []ginserver.VersionGroup{{Version: testVersion}})
-	Register(groups.MustGetGroup(testVersion), fs)
-
-	w := postForm(r, testAPIPrefix+"/files", map[string]string{"content_hash": "fail-fp"}, "file", "test.txt", "data")
-	require.Equal(t, 200, w.Code)
-
-	var resp struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-	}
-	err = json.Unmarshal(w.Body.Bytes(), &resp)
-	require.NoError(t, err)
-	require.NotEqual(t, 0, resp.Code)
-	require.Contains(t, resp.Msg, "unexpected EOF")
-}
-
-func TestHandleRedirectGetURL(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	detail, err := fs.Upload(testAppContext(), filestore.UploadRequest{
-		ContentHash: "redirect-fp",
-		Name:        "img.png",
-		Size:        1024,
-		MimeType:    "image/png",
-		Reader:      strings.NewReader(strings.Repeat("x", 1024)),
-	})
-	require.NoError(t, err)
-	_, _, objectKey, err := storage.ParseURI(detail.StorageURI)
-	require.NoError(t, err)
-
-	t.Run("redirects to presigned URL with file_id", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("GET", fmt.Sprintf("%s/files/%s/redirect", testAPIPrefix, detail.ID), nil)
-		router.ServeHTTP(w, req)
-
-		require.Equal(t, 302, w.Code)
-		require.Contains(t, w.Header().Get("Location"), "presign.example.com")
-		require.Contains(t, w.Header().Get("Location"), objectKey)
-	})
-
-	t.Run("redirects to presigned URL with storage_uri", func(t *testing.T) {
-		storageURI := detail.StorageURI
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("GET", testAPIPrefix+"/files/redirect?storage_uri="+storageURI, nil)
-		router.ServeHTTP(w, req)
-
-		require.Equal(t, 302, w.Code)
-		require.Contains(t, w.Header().Get("Location"), "presign.example.com")
-		require.Contains(t, w.Header().Get("Location"), objectKey)
-	})
-
-	t.Run("invalid file_id", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("GET", testAPIPrefix+"/files/abc/redirect", nil)
-		router.ServeHTTP(w, req)
-
-		var resp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.NotEqual(t, 0, resp.Code)
-	})
-
-	t.Run("not found by file_id", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("GET", testAPIPrefix+"/files/99999/redirect", nil)
-		router.ServeHTTP(w, req)
-
-		var resp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.NotEqual(t, 0, resp.Code)
-	})
-
-	t.Run("not found by storage_uri", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("GET", testAPIPrefix+"/files/redirect?storage_uri=file:///nonexistent/path", nil)
-		router.ServeHTTP(w, req)
-
-		var resp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.NotEqual(t, 0, resp.Code)
-	})
-
-	t.Run("missing both params", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("GET", testAPIPrefix+"/files/redirect", nil)
-		router.ServeHTTP(w, req)
-
-		var resp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.NotEqual(t, 0, resp.Code)
-	})
-}
-
-func TestHandleServeFileByID(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	detail, err := fs.Upload(testAppContext(), filestore.UploadRequest{
-		ContentHash: "serve-fp",
-		Name:        "hello.txt",
-		Size:        11,
-		MimeType:    "text/plain",
-		Reader:      strings.NewReader(strings.Repeat("x", 11)),
-	})
-	require.NoError(t, err)
-	_, _, objectKey, err := storage.ParseURI(detail.StorageURI)
-	require.NoError(t, err)
-
-	t.Run("serves file content with file_id", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("GET", fmt.Sprintf("%s/files/%s/serve", testAPIPrefix, detail.ID), nil)
-		router.ServeHTTP(w, req)
-
-		require.Equal(t, 200, w.Code)
-		require.Equal(t, "text/plain", w.Header().Get("Content-Type"))
-		require.Contains(t, w.Header().Get("Content-Disposition"), "hello.txt")
-		require.Equal(t, "11", w.Header().Get("Content-Length"))
-		require.Contains(t, w.Body.String(), objectKey)
-	})
-
-	t.Run("serves file content with storage_uri", func(t *testing.T) {
-		storageURI := detail.StorageURI
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("GET", testAPIPrefix+"/files/serve?storage_uri="+storageURI, nil)
-		router.ServeHTTP(w, req)
-
-		require.Equal(t, 200, w.Code)
-		require.Equal(t, "text/plain", w.Header().Get("Content-Type"))
-		require.Contains(t, w.Header().Get("Content-Disposition"), "hello.txt")
-		require.Equal(t, "11", w.Header().Get("Content-Length"))
-	})
-
-	t.Run("invalid file_id", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("GET", testAPIPrefix+"/files/abc/serve", nil)
-		router.ServeHTTP(w, req)
-
-		var resp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.NotEqual(t, 0, resp.Code)
-	})
-
-	t.Run("not found by file_id", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("GET", testAPIPrefix+"/files/99999/serve", nil)
-		router.ServeHTTP(w, req)
-
-		var resp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.NotEqual(t, 0, resp.Code)
-	})
-
-	t.Run("not found by storage_uri", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("GET", testAPIPrefix+"/files/serve?storage_uri=file:///nonexistent/path", nil)
-		router.ServeHTTP(w, req)
-
-		var resp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.NotEqual(t, 0, resp.Code)
-	})
-
-	t.Run("missing both params", func(t *testing.T) {
-		w := httptest.NewRecorder()
-		req, _ := http.NewRequest("GET", testAPIPrefix+"/files/serve", nil)
-		router.ServeHTTP(w, req)
-
-		var resp struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.NotEqual(t, 0, resp.Code)
-	})
-}
-
-func TestHandleIDValidation(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	tests := []struct {
-		name    string
-		method  string
-		path    string
-		body    any
-		wantMsg string
-	}{
-		// 路径参数由 gin 原生 ShouldBindUri 绑定（uri tag + validator）。
-		// 主键改为 string 后只要求非空：id=0 / 非数字串均可通过绑定，落到 filestore 层报 file not found。
-		{"getFile id=0", http.MethodGet, testAPIPrefix + "/files/0", nil, "file not found"},
-		{"getFile id=not-exist", http.MethodGet, testAPIPrefix + "/files/not-exist", nil, "file not found"},
-		{"presign-url id=not-exist", http.MethodPost, testAPIPrefix + "/files/not-exist/presign-url", nil, "file not found"},
-		{"presignUploadPartURL id=not-exist", http.MethodPost, testAPIPrefix + "/files/multipart/not-exist/parts", presignPartRequest{PartNumber: 1}, "file not found"},
-		{"presignUploadPartURL part=0", http.MethodPost, testAPIPrefix + "/files/multipart/1/parts", presignPartRequest{PartNumber: 0}, "failed on the 'required' tag"},
-		{"presignUploadPartURL part=-1", http.MethodPost, testAPIPrefix + "/files/multipart/1/parts", presignPartRequest{PartNumber: -1}, "failed on the 'gt' tag"},
-		{"completeMultipartUpload id=not-exist", http.MethodPost, testAPIPrefix + "/files/multipart/not-exist/complete", completeMultipartRequest{}, "file not found"},
-		{"abortMultipartUpload id=not-exist", http.MethodDelete, testAPIPrefix + "/files/multipart/not-exist", nil, "file not found"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			w := doReq(tt.method, router, tt.path, tt.body)
-			var resp struct {
-				Code int    `json:"code"`
-				Msg  string `json:"msg"`
-			}
-			err := json.Unmarshal(w.Body.Bytes(), &resp)
-			require.NoError(t, err)
-			require.NotEqual(t, 0, resp.Code)
-			require.Contains(t, resp.Msg, tt.wantMsg)
-		})
-	}
-}
-
-// TestHandleDelete_NonExistentID 验证删除不存在的主键幂等成功：
-// 主键为 string 后 id=not-exist 能通过绑定，硬删除无匹配行时 GORM 不报错，返回成功。
-func TestHandleDelete_NonExistentID(t *testing.T) {
-	fs := newTestStore(t)
-	router := setupRouter(fs)
-
-	w := deleteReq(router, testAPIPrefix+"/files/not-exist")
-	var resp struct {
-		Code int `json:"code"`
-	}
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
-	require.Equal(t, 0, resp.Code)
-}
-
-// assertStorageError 断言存储协议端点（预签名 PUT/GET）的错误响应：纯文本 + HTTP 状态码。
-func assertStorageError(t *testing.T, w *httptest.ResponseRecorder, status int, contains string) {
-	t.Helper()
-	require.Equal(t, status, w.Code)
-	require.Contains(t, w.Body.String(), contains)
-}
-
-// --- presign token helpers ---
-
-// buildPresignToken 构造标准 token（2 段，不带 app 绑定）。
-// 默认示例 router 不挂 app 中间件、组件非隔离（不绑定 app），故用不带 app 的 token；
-func buildPresignToken(signSecret, bucket, key, op string, expires int64) string {
-	return buildInnerPresignToken(signSecret, bucket, key, op, expires)
-}
-
-// buildInnerPresignToken 构造不带 app 绑定的内层标准 token（2 段）。
-func buildInnerPresignToken(signSecret, bucket, key, op string, expires int64) string {
-	payloadBytes, _ := json.Marshal(map[string]interface{}{
-		"key": bucket + "/" + key,
-		"op":  op,
-		"exp": expires,
-	})
-	payloadB64 := base64.URLEncoding.EncodeToString(payloadBytes)
-	mac := hmac.New(sha256.New, []byte(signSecret))
-	mac.Write([]byte(payloadB64))
-	sigB64 := base64.URLEncoding.EncodeToString(mac.Sum(nil))
-	return payloadB64 + "." + sigB64
-}
-
-// buildPresignTokenNoApp 构造**不携带** app 绑定的 token，用于验证历史/无 app 上下文兼容路径。
-func buildPresignTokenNoApp(signSecret, bucket, key, op string, expires int64) string {
-	return buildInnerPresignToken(signSecret, bucket, key, op, expires)
-}
-
-const testSignSecret = "test-sign-secret"
-
-func newTestStoreWithSignSecret(t *testing.T) *filestore.Store {
-	t.Helper()
-	db, err := gorm.Open(sqlite.Open("sqlite://:memory:"), &gorm.Config{})
-	require.NoError(t, err)
-	fs, err := filestore.New(db, &mockStorage{}, "test-bucket", filestore.WithSignSecret(testSignSecret))
-	require.NoError(t, err)
-	return fs
-}
-
-func presignPut(router *gin.Engine, bucket, key string, token, expires string, body io.Reader, contentType string) *httptest.ResponseRecorder {
-	path := testAPIPrefix + "/objects/" + bucket + "/" + key
-	req, _ := http.NewRequest("PUT", path, body)
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	q := req.URL.Query()
-	if token != "" {
-		q.Set("token", token)
-	}
-	if expires != "" {
-		q.Set("expires", expires)
-	}
-	req.URL.RawQuery = q.Encode()
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, req)
 	return w
 }
 
-func presignGet(router *gin.Engine, bucket, key string, token, expires string) *httptest.ResponseRecorder {
-	path := testAPIPrefix + "/objects/" + bucket + "/" + key
-	req, _ := http.NewRequest("GET", path, nil)
-	q := req.URL.Query()
-	if token != "" {
-		q.Set("token", token)
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// --- 同步上传 / 详情 / 删除 ---
+
+func TestHandleUpload_Success(t *testing.T) {
+	router, _ := newTestRouter(t, false)
+	content := "hello-upload"
+	w := postForm(t, router, testAPIPrefix+"/files", "", "test.txt", content, sha256Hex(content))
+	r := decode(t, w)
+	require.Equal(t, 0, r.Code, r.Msg)
+	var fr fileDetailResponse
+	require.NoError(t, json.Unmarshal(r.Data, &fr))
+	require.NotEmpty(t, fr.FileID)
+	require.Equal(t, int64(len(content)), fr.Size)
+	require.Equal(t, sha256Hex(content), fr.ContentHash)
+	require.Equal(t, "test.txt", fr.Name)
+	require.NotContains(t, string(r.Data), "storage_uri", "响应不得暴露共享存储标识")
+}
+
+// content_hash 现在是可选预期值：不提供也能上传成功，提供则不匹配会被拒。
+func TestHandleUpload_OptionalContentHash(t *testing.T) {
+	router, _ := newTestRouter(t, false)
+	w := postForm(t, router, testAPIPrefix+"/files", "", "n.txt", "data", "")
+	r := decode(t, w)
+	require.Equal(t, 0, r.Code, r.Msg)
+
+	w = postForm(t, router, testAPIPrefix+"/files", "", "m.txt", "data", sha256Hex("other"))
+	r = decode(t, w)
+	require.NotEqual(t, 0, r.Code)
+}
+
+func TestHandleGetDetail_Delete(t *testing.T) {
+	router, _ := newTestRouter(t, false)
+	w := postForm(t, router, testAPIPrefix+"/files", "", "d.txt", "detail", "")
+	var fr fileDetailResponse
+	require.NoError(t, json.Unmarshal(decode(t, w).Data, &fr))
+
+	w = doJSON(t, router, http.MethodGet, testAPIPrefix+"/files/"+fr.FileID, "", nil)
+	require.Equal(t, 0, decode(t, w).Code)
+
+	w = doJSON(t, router, http.MethodDelete, testAPIPrefix+"/files/"+fr.FileID, "", nil)
+	require.Equal(t, 0, decode(t, w).Code)
+
+	w = doJSON(t, router, http.MethodGet, testAPIPrefix+"/files/"+fr.FileID, "", nil)
+	require.NotEqual(t, 0, decode(t, w).Code)
+}
+
+// 两应用隔离：app-b 拿不到 app-a 的 File。
+func TestHandle_TwoAppIsolation(t *testing.T) {
+	router, _ := newTestRouter(t, true)
+	w := postForm(t, router, testAPIPrefix+"/files", "app-a", "secret.txt", "top-secret", "")
+	var fr fileDetailResponse
+	require.NoError(t, json.Unmarshal(decode(t, w).Data, &fr))
+	require.NotEmpty(t, fr.FileID)
+
+	w = doJSON(t, router, http.MethodGet, testAPIPrefix+"/files/"+fr.FileID, "app-b", nil)
+	require.NotEqual(t, 0, decode(t, w).Code, "app-b 不得读取 app-a 的文件")
+
+	// app-a 自己可读。
+	w = doJSON(t, router, http.MethodGet, testAPIPrefix+"/files/"+fr.FileID, "app-a", nil)
+	require.Equal(t, 0, decode(t, w).Code)
+}
+
+// 旧入口不可再用。
+func TestOldRoutesRemoved(t *testing.T) {
+	router, _ := newTestRouter(t, false)
+	w := doJSON(t, router, http.MethodPost, testAPIPrefix+"/files/exists-by-hash", "", map[string]string{"content_hash": "x"})
+	require.Equal(t, http.StatusNotFound, w.Code)
+	w = doJSON(t, router, http.MethodPost, testAPIPrefix+"/files/multipart", "", map[string]any{})
+	require.Equal(t, http.StatusNotFound, w.Code)
+}
+
+// --- 上传任务 HTTP 链路 ---
+
+func TestUploadTask_PresignedE2E(t *testing.T) {
+	router, _ := newTestRouter(t, false)
+	content := "presigned-http-content"
+
+	w := doJSON(t, router, http.MethodPost, testAPIPrefix+"/uploads", "", map[string]any{
+		"mode": "presigned", "name": "p.txt", "scene": "s",
+	})
+	r := decode(t, w)
+	require.Equal(t, 0, r.Code, r.Msg)
+	var up uploadDetailResponse
+	require.NoError(t, json.Unmarshal(r.Data, &up))
+	require.NotEmpty(t, up.UploadID)
+	require.Equal(t, "uploading", up.Status)
+
+	w = doJSON(t, router, http.MethodPost, testAPIPrefix+"/uploads/"+up.UploadID+"/presign-url", "", nil)
+	r = decode(t, w)
+	require.Equal(t, 0, r.Code, r.Msg)
+	var pu presignURLResponse
+	require.NoError(t, json.Unmarshal(r.Data, &pu))
+	require.NotEmpty(t, pu.URL)
+
+	// 回放预签名 PUT URL。
+	u, err := url.Parse(pu.URL)
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPut, u.RequestURI(), strings.NewReader(content))
+	require.NoError(t, err)
+	putW := httptest.NewRecorder()
+	router.ServeHTTP(putW, req)
+	require.Equal(t, 200, putW.Code, putW.Body.String())
+
+	w = doJSON(t, router, http.MethodPost, testAPIPrefix+"/uploads/"+up.UploadID+"/complete", "", map[string]any{})
+	r = decode(t, w)
+	require.Equal(t, 0, r.Code, r.Msg)
+	var fr fileDetailResponse
+	require.NoError(t, json.Unmarshal(r.Data, &fr))
+	require.Equal(t, sha256Hex(content), fr.ContentHash)
+
+	// 重复完成返回同一 File。
+	w = doJSON(t, router, http.MethodPost, testAPIPrefix+"/uploads/"+up.UploadID+"/complete", "", map[string]any{})
+	require.Equal(t, 0, decode(t, w).Code)
+	var fr2 fileDetailResponse
+	require.NoError(t, json.Unmarshal(decode(t, w).Data, &fr2))
+	require.Equal(t, fr.FileID, fr2.FileID)
+
+	// 下载 /serve 返回上传字节。
+	w = doJSON(t, router, http.MethodGet, testAPIPrefix+"/files/"+fr.FileID+"/serve", "", nil)
+	require.Equal(t, 200, w.Code)
+	require.Equal(t, content, w.Body.String())
+}
+
+func TestUploadTask_MultipartE2E(t *testing.T) {
+	router, _ := newTestRouter(t, false)
+	part1 := "part-one-"
+	part2 := "part-two"
+
+	w := doJSON(t, router, http.MethodPost, testAPIPrefix+"/uploads", "", map[string]any{
+		"mode": "multipart", "name": "big.bin",
+	})
+	var up uploadDetailResponse
+	require.NoError(t, json.Unmarshal(decode(t, w).Data, &up))
+	require.NotEmpty(t, up.UploadID)
+
+	var completed []uploadPart
+	for i, part := range []string{part1, part2} {
+		partNum := i + 1
+		w := doJSON(t, router, http.MethodPost, testAPIPrefix+"/uploads/"+up.UploadID+"/parts", "", map[string]any{"part_number": partNum})
+		r := decode(t, w)
+		require.Equal(t, 0, r.Code, r.Msg)
+		var pu presignURLResponse
+		require.NoError(t, json.Unmarshal(r.Data, &pu))
+
+		u, err := url.Parse(pu.URL)
+		require.NoError(t, err)
+		req, err := http.NewRequest(http.MethodPut, u.RequestURI(), strings.NewReader(part))
+		require.NoError(t, err)
+		putW := httptest.NewRecorder()
+		router.ServeHTTP(putW, req)
+		require.Equal(t, 200, putW.Code, putW.Body.String())
+		var pr presignedPartResponse
+		require.NoError(t, json.Unmarshal(decode(t, putW).Data, &pr))
+		require.Equal(t, partNum, pr.PartNumber)
+		require.NotEmpty(t, pr.ETag)
+		completed = append(completed, uploadPart{PartNumber: int32(partNum), ETag: pr.ETag})
 	}
-	if expires != "" {
-		q.Set("expires", expires)
-	}
-	req.URL.RawQuery = q.Encode()
-	w := httptest.NewRecorder()
-	router.ServeHTTP(w, req)
-	return w
+
+	// 列出已上传分片。
+	w = doJSON(t, router, http.MethodGet, testAPIPrefix+"/uploads/"+up.UploadID+"/parts", "", nil)
+	r := decode(t, w)
+	require.Equal(t, 0, r.Code, r.Msg)
+	var lp listPartsResponse
+	require.NoError(t, json.Unmarshal(r.Data, &lp))
+	require.Len(t, lp.Parts, 2)
+
+	w = doJSON(t, router, http.MethodPost, testAPIPrefix+"/uploads/"+up.UploadID+"/complete", "", map[string]any{"parts": completed})
+	r = decode(t, w)
+	require.Equal(t, 0, r.Code, r.Msg)
+	var fr fileDetailResponse
+	require.NoError(t, json.Unmarshal(r.Data, &fr))
+	require.Equal(t, sha256Hex(part1+part2), fr.ContentHash)
 }
 
-func setupPresignRouter(fs *filestore.Store) *gin.Engine {
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	groups := ginserver.NewRouterGroups(r, testAppName, []ginserver.VersionGroup{{Version: testVersion}})
-	Register(groups.MustGetGroup(testVersion), fs)
-	return r
+func TestUploadTask_Errors(t *testing.T) {
+	router, _ := newTestRouter(t, false)
+	w := doJSON(t, router, http.MethodGet, testAPIPrefix+"/uploads/no-such", "", nil)
+	require.NotEqual(t, 0, decode(t, w).Code)
+	w = doJSON(t, router, http.MethodPost, testAPIPrefix+"/uploads/no-such/complete", "", map[string]any{})
+	require.NotEqual(t, 0, decode(t, w).Code)
+
+	// 创建任务后取消，再完成应失败。
+	w = doJSON(t, router, http.MethodPost, testAPIPrefix+"/uploads", "", map[string]any{"mode": "presigned", "name": "x"})
+	var up uploadDetailResponse
+	require.NoError(t, json.Unmarshal(decode(t, w).Data, &up))
+	w = doJSON(t, router, http.MethodDelete, testAPIPrefix+"/uploads/"+up.UploadID, "", nil)
+	require.Equal(t, 0, decode(t, w).Code)
+	w = doJSON(t, router, http.MethodPost, testAPIPrefix+"/uploads/"+up.UploadID+"/complete", "", map[string]any{})
+	require.NotEqual(t, 0, decode(t, w).Code)
 }
 
-// --- presign put tests ---
+// --- 下载：预签名 GET 往返 ---
 
-func TestHandlePresignedPut(t *testing.T) {
-	bucket := "test-bucket"
-	key := "uploads/file.txt"
-	fileContent := "hello presigned upload"
+func TestPresignedGetURL_RoundTrip(t *testing.T) {
+	router, _ := newTestRouter(t, false)
+	content := "download me"
+	w := postForm(t, router, testAPIPrefix+"/files", "", "d.txt", content, "")
+	var fr fileDetailResponse
+	require.NoError(t, json.Unmarshal(decode(t, w).Data, &fr))
 
-	t.Run("success", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-		future := time.Now().UTC().Unix() + 3600
-		expiresStr := strconv.FormatInt(future, 10)
-		token := buildPresignToken(testSignSecret, bucket, key, "put", future)
+	w = doJSON(t, router, http.MethodPost, testAPIPrefix+"/files/"+fr.FileID+"/presign-url", "", nil)
+	r := decode(t, w)
+	require.Equal(t, 0, r.Code, r.Msg)
+	var pu presignURLResponse
+	require.NoError(t, json.Unmarshal(r.Data, &pu))
+	require.Contains(t, pu.URL, "token=")
 
-		w := presignPut(router, bucket, key, token, expiresStr, strings.NewReader(fileContent), "text/plain")
-		require.Equal(t, 200, w.Code)
+	u, err := url.Parse(pu.URL)
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, u.RequestURI(), nil)
+	require.NoError(t, err)
+	getW := httptest.NewRecorder()
+	router.ServeHTTP(getW, req)
+	require.Equal(t, 200, getW.Code)
+	body, _ := io.ReadAll(getW.Body)
+	require.Equal(t, content, string(body))
 
-		var resp struct {
-			Code int                  `json:"code"`
-			Data presignedPutResponse `json:"data"`
-		}
-		err := json.Unmarshal(w.Body.Bytes(), &resp)
-		require.NoError(t, err)
-		require.Equal(t, 0, resp.Code)
-		require.NotEmpty(t, resp.Data.URI)
-	})
-
-	t.Run("missing token and expires", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-
-		w := presignPut(router, bucket, key, "", "", strings.NewReader(fileContent), "")
-		assertStorageError(t, w, 403, "missing token or expires")
-	})
-
-	t.Run("empty bucket or key", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-		future := time.Now().UTC().Unix() + 3600
-		expiresStr := strconv.FormatInt(future, 10)
-		token := buildPresignToken(testSignSecret, bucket, key, "put", future)
-
-		w := presignPut(router, "", key, token, expiresStr, strings.NewReader(fileContent), "")
-		assertStorageError(t, w, 400, "bucket and key are required")
-	})
-
-	t.Run("expired token", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-		past := time.Now().UTC().Unix() - 3600
-		expiresStr := strconv.FormatInt(past, 10)
-		token := buildPresignToken(testSignSecret, bucket, key, "put", past)
-
-		w := presignPut(router, bucket, key, token, expiresStr, strings.NewReader(fileContent), "")
-		assertStorageError(t, w, 403, "presigned url expired")
-	})
-
-	t.Run("operation mismatch", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-		future := time.Now().UTC().Unix() + 3600
-		expiresStr := strconv.FormatInt(future, 10)
-		token := buildPresignToken(testSignSecret, bucket, key, "get", future)
-
-		// get token 不能用于写入
-		w := presignPut(router, bucket, key, token, expiresStr, strings.NewReader(fileContent), "")
-		assertStorageError(t, w, 403, "operation mismatch")
-	})
-
-	t.Run("key mismatch", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-		future := time.Now().UTC().Unix() + 3600
-		expiresStr := strconv.FormatInt(future, 10)
-		token := buildPresignToken(testSignSecret, bucket, "other/key.txt", "put", future)
-
-		w := presignPut(router, bucket, key, token, expiresStr, strings.NewReader(fileContent), "")
-		assertStorageError(t, w, 403, "key mismatch")
-	})
-
-	t.Run("invalid token format", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-		future := time.Now().UTC().Unix() + 3600
-		expiresStr := strconv.FormatInt(future, 10)
-
-		w := presignPut(router, bucket, key, "not.a.valid.token", expiresStr, strings.NewReader(fileContent), "")
-		assertStorageError(t, w, 403, "invalid presigned token")
-	})
-
-	t.Run("storage put failure", func(t *testing.T) {
-		db, err := gorm.Open(sqlite.Open("sqlite://:memory:"), &gorm.Config{})
-		require.NoError(t, err)
-		fs, err := filestore.New(db, &failingPutMockStorage{}, "test-bucket", filestore.WithSignSecret(testSignSecret))
-		require.NoError(t, err)
-		router := setupPresignRouter(fs)
-		future := time.Now().UTC().Unix() + 3600
-		expiresStr := strconv.FormatInt(future, 10)
-		token := buildPresignToken(testSignSecret, bucket, key, "put", future)
-
-		w := presignPut(router, bucket, key, token, expiresStr, strings.NewReader(fileContent), "")
-		assertStorageError(t, w, 500, "unexpected EOF")
-	})
-}
-
-// --- presign get tests ---
-
-func TestHandlePresignedGet(t *testing.T) {
-	bucket := "test-bucket"
-	key := "uploads/file.txt"
-
-	t.Run("anonymous access is rejected", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-
-		// 对象默认私有：没有 token 一律拒绝，不能读出任何内容
-		w := presignGet(router, bucket, key, "", "")
-		assertStorageError(t, w, 403, "missing token or expires")
-		require.NotContains(t, w.Body.String(), "mock file content")
-
-		w = presignGet(router, bucket, key, "forged-token", strconv.FormatInt(time.Now().Unix()+3600, 10))
-		assertStorageError(t, w, 403, "invalid presigned token")
-	})
-
-	t.Run("with valid token", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-		future := time.Now().UTC().Unix() + 3600
-		expiresStr := strconv.FormatInt(future, 10)
-		token := buildPresignToken(testSignSecret, bucket, key, "get", future)
-
-		w := presignGet(router, bucket, key, token, expiresStr)
-		require.Equal(t, 200, w.Code)
-		require.Contains(t, w.Body.String(), "mock file content: "+key)
-	})
-
-	t.Run("token without expires", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-
-		w := presignGet(router, bucket, key, "some-token", "")
-		assertStorageError(t, w, 403, "missing token or expires query parameter")
-	})
-
-	t.Run("expires without token", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-
-		w := presignGet(router, bucket, key, "", "12345")
-		assertStorageError(t, w, 403, "missing token or expires query parameter")
-	})
-
-	t.Run("empty bucket or key", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-
-		w := presignGet(router, "", key, "", "")
-		require.Equal(t, 400, w.Code)
-		require.Contains(t, w.Body.String(), "bucket and key are required")
-	})
-
-	t.Run("expired token", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-		past := time.Now().UTC().Unix() - 3600
-		expiresStr := strconv.FormatInt(past, 10)
-		token := buildPresignToken(testSignSecret, bucket, key, "get", past)
-
-		w := presignGet(router, bucket, key, token, expiresStr)
-		require.Equal(t, 403, w.Code)
-		require.Contains(t, w.Body.String(), "presigned url expired")
-	})
-
-	t.Run("operation mismatch", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-		future := time.Now().UTC().Unix() + 3600
-		expiresStr := strconv.FormatInt(future, 10)
-		token := buildPresignToken(testSignSecret, bucket, key, "put", future)
-
-		w := presignGet(router, bucket, key, token, expiresStr)
-		require.Equal(t, 403, w.Code)
-		require.Contains(t, w.Body.String(), "operation mismatch")
-	})
-
-	t.Run("key mismatch", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-		future := time.Now().UTC().Unix() + 3600
-		expiresStr := strconv.FormatInt(future, 10)
-		token := buildPresignToken(testSignSecret, bucket, "other/key.txt", "get", future)
-
-		w := presignGet(router, bucket, key, token, expiresStr)
-		require.Equal(t, 403, w.Code)
-		require.Contains(t, w.Body.String(), "key mismatch")
-	})
-
-	t.Run("invalid token format", func(t *testing.T) {
-		fs := newTestStoreWithSignSecret(t)
-		router := setupPresignRouter(fs)
-		future := time.Now().UTC().Unix() + 3600
-		expiresStr := strconv.FormatInt(future, 10)
-
-		w := presignGet(router, bucket, key, "garbage", expiresStr)
-		require.Equal(t, 403, w.Code)
-		require.Contains(t, w.Body.String(), "invalid")
-	})
+	// 去掉 token 必须被拒。
+	u2 := *u
+	q := u2.Query()
+	q.Del("token")
+	u2.RawQuery = q.Encode()
+	req2, _ := http.NewRequest(http.MethodGet, u2.RequestURI(), nil)
+	noTokenW := httptest.NewRecorder()
+	router.ServeHTTP(noTokenW, req2)
+	require.NotEqual(t, 200, noTokenW.Code)
 }

@@ -108,11 +108,17 @@ var components = []component{
 				{column: "id", mysql: "varchar(36)", postgres: "character varying(36)"},
 				{column: "content_hash", mysql: "varchar(64)", postgres: "character varying(64)"},
 				{column: "storage_uri", mysql: "varchar(512)", postgres: "character varying(512)"},
+				{column: "mime_type", mysql: "varchar(128)", postgres: "character varying(128)"},
 			},
 			"core_file": {
 				{column: "blob_id", mysql: "varchar(36)", postgres: "character varying(36)"},
-				{column: "multipart_upload_id", mysql: "varchar(128)", postgres: "character varying(128)"},
+				{column: "name", mysql: "varchar(256)", postgres: "character varying(256)"},
+			},
+			"core_file_upload": {
+				{column: "file_id", mysql: "varchar(36)", postgres: "character varying(36)"},
+				{column: "mode", mysql: "varchar(32)", postgres: "character varying(32)"},
 				{column: "status", mysql: "varchar(32)", postgres: "character varying(32)"},
+				{column: "multipart_upload_id", mysql: "varchar(512)", postgres: "character varying(512)"},
 			},
 		},
 	},

@@ -281,12 +281,13 @@ err = elector.Run(ctx, distlock.Callbacks{
 ## filestore
 
 ### 简介
-`filestore` 是 `storage`（S3 / 本地）之上的**文件业务层**：补齐落库元数据、按内容哈希去重、分片上传会话与预签名 URL 的签发/校验。`core_file` 保存逻辑文件，`core_file_blob` 保存去重后的物理内容。
+`filestore` 是 `storage`（S3 / 本地）之上的**文件业务层**：补齐落库元数据、全局内容去重、上传任务（分片 / 预签名直传）与预签名 URL 的签发/校验。`core_file_blob` 是全局共享的内容登记，`core_file` 是业务引用，`core_file_upload` 是上传任务。
 
 ### 特性
-- 上传状态机：`uploading -> merging -> completed`，异常路径落 `aborted`
-- 去重：同一 app 内重复上传创建独立文件，共享同一份物理内容
-- 分片上传会话与预签名 URL 的签发/校验
+- 上传任务状态机：`uploading -> completing -> completed`，异常路径落 `aborted` / `expired` / `failed`
+- 全局去重：同一存储域内所有应用共享同一份已登记内容；每次成功上传/复用产生独立 File
+- 删除只软删除当前应用的 File，不回收物理对象
+- 分片上传任务与预签名直传 / 下载的签发与校验
 - 自持表：`New`/`Init` 默认建表（幂等），也可传 `WithoutAutoMigrate()` 改由发布流程 `filestore.Migrate(db)`
 - MySQL 与 PostgreSQL 完整 DDL 见 [filestore README](filestore/README.md)
 
