@@ -2,217 +2,106 @@ package filestore
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
-	"github.com/morehao/golib/dbaccess/gormdao"
-	"github.com/morehao/golib/storage"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
-// Lock the blob before reading references. All reference changes use this order.
-func (s *Store) withBlob(ctx context.Context, column, value string, fn func(*Store, *blobEntity) error) error {
-	if value == "" {
-		return ErrInvalidArgument
+// blobSpec 已校验通过的待登记内容。ContentHash 为小写十六进制 SHA-256，StorageURI 为规范化地址。
+type blobSpec struct {
+	ContentHash string
+	Size        int64
+	MimeType    string
+	StorageURI  string
+}
+
+// withTx 返回绑定事务的 Store 副本（三个 DAO 一起切换）。
+func (s *Store) withTx(tx *gorm.DB) *Store {
+	scoped := *s
+	scoped.blobDAO = s.blobDAO.WithTx(tx)
+	scoped.fileDAO = s.fileDAO.WithTx(tx)
+	scoped.uploadDAO = s.uploadDAO.WithTx(tx)
+	return &scoped
+}
+
+// registerBlobAndFile 统一登记事务：登记全局 Blob（按 content_hash 去重）并创建当前应用的 File。
+//
+// 语义：
+//   - 按 content_hash 插入 Blob；命中已有 Blob 时沿用原 URI（不覆盖已有 MIME）。
+//   - 唯一键竞争时读取获胜记录并核对大小；只处理哈希冲突，其他错误原样返回。
+//   - 若驱动使事务失效，回滚后在新事务中重试（重试时先按 content_hash 读到获胜记录）。
+//   - 校验同哈希大小一致（不一致返回 ErrSizeMismatch）。
+func (s *Store) registerBlobAndFile(ctx context.Context, spec blobSpec, name, scene string) (*File, error) {
+	if spec.ContentHash == "" || spec.StorageURI == "" {
+		return nil, fmt.Errorf("%w: content_hash and storage_uri are required", ErrInvalidArgument)
 	}
-	return s.blobDAO.DB(ctx).Transaction(func(tx *gorm.DB) error {
-		scoped := *s
-		scoped.blobDAO = s.blobDAO.WithTx(tx)
-		scoped.fileDAO = s.fileDAO.WithTx(tx)
-		var blob blobEntity
-		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where(clause.Eq{Column: clause.Column{Name: column}, Value: value}).Take(&blob).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return fn(&scoped, nil)
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		f, err := s.registerBlobAndFileTx(ctx, spec, name, scene)
+		if err == nil {
+			return f, nil
 		}
+		lastErr = err
+		// A concurrent writer can win the content_hash unique key. The winning
+		// record is now visible; retry in a fresh transaction where the lookup
+		// path will pick it up. Any other error is returned as-is.
+		if !s.contentHashExists(ctx, spec.ContentHash) {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+// contentHashExists 读取全局 Blob by content_hash，用于判断失败是否源于哈希唯一键竞争。
+func (s *Store) contentHashExists(ctx context.Context, contentHash string) bool {
+	b, err := s.blobDAO.GetByCond(ctx, &blobCond{ContentHash: contentHash})
+	return err == nil && b != nil
+}
+
+// registerBlobAndFileTx 单个事务内的登记：先按 content_hash 查，命中则校验大小后复用；
+// 未命中则插入 Blob 再建 File。
+func (s *Store) registerBlobAndFileTx(ctx context.Context, spec blobSpec, name, scene string) (*File, error) {
+	var result *File
+	err := s.blobDAO.DB(ctx).Transaction(func(tx *gorm.DB) error {
+		scoped := s.withTx(tx)
+		blob, err := scoped.registerBlobInTx(ctx, spec)
 		if err != nil {
 			return err
 		}
-		return fn(&scoped, &blob)
-	})
-}
-
-func (s *Store) latestCompleted(ctx context.Context, blobID string) (*fileEntity, error) {
-	return s.fileDAO.GetByCond(ctx, &fileCond{BaseCond: gormdao.BaseCond{OrderField: "created_at DESC, id DESC"}, BlobID: blobID, Status: FileStatusCompleted})
-}
-
-// FindByHash returns the latest completed file, never a pending blob.
-func (s *Store) FindByHash(ctx context.Context, hash string) (*File, bool, error) {
-	if hash == "" {
-		return nil, false, ErrInvalidArgument
-	}
-	blob, err := s.blobDAO.GetByCond(ctx, &blobCond{ContentHash: hash})
-	if err != nil || blob == nil {
-		return nil, false, err
-	}
-	rec, err := s.latestCompleted(ctx, blob.ID)
-	if err != nil || rec == nil {
-		return nil, false, err
-	}
-	return fileFromBlob(rec, blob), true, nil
-}
-
-func (s *Store) ExistsByHash(ctx context.Context, hash string) (bool, error) {
-	_, ok, err := s.FindByHash(ctx, hash)
-	return ok, err
-}
-
-// UploadByHash creates an independent file. Callers must authorize reuse first.
-func (s *Store) UploadByHash(ctx context.Context, req UploadByHashRequest) (*File, bool, error) {
-	if req.Size < 0 {
-		return nil, false, ErrInvalidArgument
-	}
-	f, err := s.attach(ctx, req, "", attachExisting)
-	if errors.Is(err, ErrUploadInProgress) {
-		return nil, false, nil
-	}
-	return f, f != nil && err == nil, err
-}
-
-type attachMode uint8
-
-const (
-	attachExisting attachMode = iota // no new object
-	attachUploaded                   // Store owns the newly written object
-	attachRecorded                   // caller owns the candidate object
-	attachMultipart
-)
-
-// An empty key only attempts reuse. A multipart request reserves a fresh blob.
-func (s *Store) attach(ctx context.Context, req UploadByHashRequest, key string, mode attachMode) (*File, error) {
-	var file *File
-	var obsolete string
-	var insertFailed bool
-	var session string
-	write := func(t *Store, b *blobEntity) error {
-		if b != nil {
-			rec, err := t.latestCompleted(ctx, b.ID)
-			if err != nil {
-				return err
-			}
-			if rec != nil {
-				if mode == attachMultipart {
-					return ErrContentExists
-				}
-				if req.Size > 0 && req.Size != b.Size {
-					return ErrSizeMismatch
-				}
-			} else {
-				var active int64
-				if err := t.fileDAO.DB(ctx).Model(&fileEntity{}).Where("blob_id = ? AND status IN ?", b.ID, []FileStatus{FileStatusUploading, FileStatusMerging}).Count(&active).Error; err != nil {
-					return err
-				}
-				if active > 0 {
-					return ErrUploadInProgress
-				}
-				if key == "" {
-					return nil
-				}
-				if err := t.fileDAO.DB(ctx).Model(&fileEntity{}).Where("blob_id = ?", b.ID).Updates(map[string]any{"blob_id": "", "multipart_upload_id": ""}).Error; err != nil {
-					return err
-				}
-				if err := t.blobDAO.Delete(ctx, b.ID, ""); err != nil {
-					return err
-				}
-				obsolete = b.StorageURI
-				b = nil
-			}
-		}
-		if b == nil {
-			if key == "" {
-				return nil
-			}
-			b = &blobEntity{ContentHash: req.ContentHash, Size: req.Size, StorageURI: t.buildStorageURI(key)}
-			if err := t.blobDAO.Insert(ctx, b); err != nil {
-				insertFailed = true
-				return err
-			}
-		}
-		rec := &fileEntity{BlobID: b.ID, Name: req.Name, MimeType: req.MimeType, Scene: req.Scene, Status: FileStatusCompleted}
-		if mode == attachMultipart {
-			var err error
-			session, err = t.st.CreateMultipart(ctx, t.bucket, key, storage.CreateMultipartInput{ContentType: req.MimeType, Size: req.Size})
-			if err != nil {
-				return fmt.Errorf("filestore.CreateMultipartUpload: create multipart upload: %w", err)
-			}
-			rec.MultipartUploadID = session
-			rec.Status = FileStatusUploading
-		}
-		if err := t.fileDAO.Insert(ctx, rec); err != nil {
+		rec := &fileEntity{BlobID: blob.ID, Name: name, Scene: scene}
+		if err := scoped.fileDAO.Insert(ctx, rec); err != nil {
 			return err
 		}
-		file = fileFromBlob(rec, b)
+		result = fileFromBlob(rec, blob)
 		return nil
-	}
-	err := s.withBlob(ctx, "content_hash", req.ContentHash, write)
-	if err != nil && insertFailed {
-		// A concurrent writer can win the unique key. Re-read in a fresh transaction.
-		obsolete = ""
-		err = s.withBlob(ctx, "content_hash", req.ContentHash, write)
-	}
+	})
 	if err != nil {
-		// A failed commit has an unknown outcome. Only clean up on confirmed rollback.
-		if file == nil && key != "" && mode == attachUploaded {
-			_ = s.st.DeleteObject(ctx, s.bucket, key)
-		}
-		if session != "" && file == nil {
-			_ = s.st.AbortMultipart(ctx, storage.MultipartRef{Bucket: s.bucket, Key: key, UploadID: session})
-		}
 		return nil, err
 	}
-	if obsolete != "" && file != nil && obsolete != file.StorageURI {
-		_ = s.removeObject(ctx, obsolete)
-	}
-	return file, nil
+	return result, nil
 }
 
-func (s *Store) removeObject(ctx context.Context, uri string) error {
-	_, bucket, key, err := s.parseStorageURI(uri)
+// registerBlobInTx 在给定事务 Store 内登记 Blob 并返回最终 Blob 记录。
+// 已存在同 content_hash 的记录时校验大小一致并复用（不覆盖已有 MIME/URI）。
+func (s *Store) registerBlobInTx(ctx context.Context, spec blobSpec) (*blobEntity, error) {
+	blob, err := s.blobDAO.GetByCond(ctx, &blobCond{ContentHash: spec.ContentHash})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err = s.st.DeleteObject(ctx, bucket, key); errors.Is(err, storage.ErrNotFound) {
-		return nil
-	}
-	return err
-}
-
-// Delete 软删除文件，最后一个引用消失后再回收存储对象。
-func (s *Store) Delete(ctx context.Context, id string) error {
-	rec, err := s.fileDAO.GetByID(ctx, id)
-	if err != nil {
-		return err
-	}
-	if rec == nil {
-		return ErrFileNotFound
-	}
-	if rec.BlobID == "" {
-		return s.fileDAO.Delete(ctx, id, "")
-	}
-	var obsolete string
-	err = s.withBlob(ctx, "id", rec.BlobID, func(t *Store, b *blobEntity) error {
-		current, err := t.fileDAO.GetByID(ctx, id)
-		if err != nil {
-			return err
+	if blob != nil {
+		if blob.Size != spec.Size {
+			return nil, fmt.Errorf("%w: content_hash=%s existing_size=%d new_size=%d", ErrSizeMismatch, spec.ContentHash, blob.Size, spec.Size)
 		}
-		if current == nil {
-			return ErrFileNotFound
-		}
-		if err = t.fileDAO.Delete(ctx, id, ""); err != nil {
-			return err
-		}
-		if b == nil {
-			return nil
-		}
-		n, err := t.fileDAO.CountByCond(ctx, &fileCond{BlobID: b.ID})
-		if err != nil || n > 0 {
-			return err
-		}
-		obsolete = b.StorageURI
-		return t.blobDAO.Delete(ctx, b.ID, "")
-	})
-	if err != nil || obsolete == "" {
-		return err
+		return blob, nil
 	}
-	return s.removeObject(ctx, obsolete)
+	blob = &blobEntity{
+		ContentHash: spec.ContentHash,
+		Size:        spec.Size,
+		MimeType:    spec.MimeType,
+		StorageURI:  spec.StorageURI,
+	}
+	if err := s.blobDAO.Insert(ctx, blob); err != nil {
+		return nil, err
+	}
+	return blob, nil
 }

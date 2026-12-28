@@ -7,78 +7,34 @@ import (
 	"github.com/morehao/golib/storage"
 )
 
-// PresignPut 为「服务端自行生成的 staging 对象 key」签发预签名 PUT URL。
+// PresignPut 为「预签名直传任务」的候选 Key 签发预签名 PUT URL。
 //
-// 与 Upload 的分工：Upload 由服务端亲自收字节；本方法只签发
-// 一个指向调用方给定 key 的预签名 URL，客户端直传对象存储，字节不经过服务端。
-// key 必须由调用方（即 ark-rag 这类业务方）按自己的暂存前缀生成，**不得由用户
-// 文件名拼出**；本方法不校验 key 的命名空间，只透传签名。
-//
-// 语义与 PresignGet 一致：启用 WithAppScope 时 token 绑定 ctx 的 app
-// （跨 app 转发被拒），缺 app fail-closed；不指定有效期时使用默认值。
-// 返回的 PresignedRequest 含 Method/URL/Headers/
-// ExpiresAt，调用方必须原样发送 Method + URL + Headers。
-func (s *Store) PresignPut(ctx context.Context, bucket, key string, opts ...PresignOption) (*storage.PresignedRequest, error) {
-	if key == "" {
-		return nil, fmt.Errorf("%w: key is required", ErrInvalidArgument)
-	}
-	if bucket == "" {
-		bucket = s.bucket
-	}
-	if _, err := s.requireApp(ctx); err != nil {
-		return nil, fmt.Errorf("filestore.PresignPut: %w", err)
-	}
-	expires, err := storage.ResolvePresignTTL(applyPresignOptions(opts...))
+// 签名只允许写入该任务绑定的候选目标（token 绑定 bucket/key/op/有效期）；
+// 调用方按 Upload.ID 定位任务，不再接受任意自定义 Key。
+// 语义与 PresignGet 一致：启用 WithAppScope 时 token 绑定 ctx 的 app；
+// 不指定有效期时使用默认值。
+func (s *Store) PresignPut(ctx context.Context, uploadID string, opts ...PresignOption) (*storage.PresignedRequest, error) {
+	u, err := s.uploadDAO.GetByID(ctx, uploadID)
 	if err != nil {
 		return nil, fmt.Errorf("filestore.PresignPut: %w", err)
 	}
+	if u == nil {
+		return nil, fmt.Errorf("%w: id=%s", ErrUploadNotFound, uploadID)
+	}
+	if u.Mode != UploadModePresigned {
+		return nil, fmt.Errorf("%w: mode=%s", ErrUploadModeMismatch, u.Mode)
+	}
+	if err := s.ensureUploadAccepting(ctx, u); err != nil {
+		return nil, fmt.Errorf("filestore.PresignPut: %w", err)
+	}
+	_, bucket, key, err := s.parseStorageURI(u.StorageURI)
+	if err != nil {
+		return nil, fmt.Errorf("filestore.PresignPut: %w", err)
+	}
+	expires := applyPresignOptions(opts...)
 	presigned, err := s.st.PresignPutObject(ctx, bucket, key, expires)
 	if err != nil {
 		return nil, fmt.Errorf("filestore.PresignPut: presign: %w", err)
 	}
-	// token 绑 app：同 PresignGet / 分片 URL，防跨 app 转发越权写入。
 	return s.applyPresignAppBound(ctx, presigned)
-}
-
-// RecordUploadedRequest 描述「对象已经落在 storage」的一次上传登记。
-// 这是预签名直传之后的新登记形态：字节不再经过服务端，只需把已在 storage 的
-// 对象（Bucket + Key）按 name/mime/sha/size 登记成一条 core_file。
-type RecordUploadedRequest struct {
-	// Key 已在 storage 的对象 key（如 complete 校验通过后的 candidate key），
-	// 落在 Store 构造时的 bucket 下。
-	Key string
-	// ContentHash 该对象内容的 SHA-256（调用方已校验）；同租户已有同 hash 的
-	// core_file_blob 时复用它（不改其 storage_uri），否则新建 core_file_blob 指向该对象。
-	ContentHash string
-	// Size 对象字节数。
-	Size int64
-	// Name / MimeType / Scene 写进 core_file 的展示与归类字段。
-	Name     string
-	MimeType string
-	Scene    string
-}
-
-// RecordUploaded 用「已落在 storage 的对象 + name/mime/sha/size」登记一条
-// core_file（一次上传行为），并复用或创建对应的 core_file_blob。
-//
-// 规则（与 Upload 的落库语义一致，只是 bytes 已在 storage）：
-//   - 同租户（app）已有同 content_hash 的 core_file_blob：复用该行，**不改**其
-//     storage_uri（内容寻址去重，同内容同对象）；本次传入的 Key 没有被引用。
-//   - 没有：以 (Bucket, Key) 的 storage_uri 新建 core_file_blob；
-//   - 每次调用都新建一条 core_file（哈希命中也新建），Status=completed。
-//
-// 失败回滚：新建 core_file_blob 后写 upload 记录失败时，删除刚建的 core_file_blob 行
-// （它指向尚未被任何 upload 引用的对象）；复用已有 core_file_blob 时不动它。
-func (s *Store) RecordUploaded(ctx context.Context, req RecordUploadedRequest) (*File, error) {
-	if req.ContentHash == "" || req.Key == "" {
-		return nil, fmt.Errorf("%w: content_hash and key are required", ErrInvalidArgument)
-	}
-	if req.Size <= 0 {
-		return nil, fmt.Errorf("%w: size must be positive", ErrInvalidArgument)
-	}
-	if _, err := s.requireApp(ctx); err != nil {
-		return nil, fmt.Errorf("filestore.RecordUploaded: %w", err)
-	}
-
-	return s.attach(ctx, UploadByHashRequest{ContentHash: req.ContentHash, Name: req.Name, MimeType: req.MimeType, Scene: req.Scene, Size: req.Size}, req.Key, attachRecorded)
 }

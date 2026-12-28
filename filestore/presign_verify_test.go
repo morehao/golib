@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -95,10 +96,31 @@ func TestParsePresignedToken_Checks(t *testing.T) {
 	require.Error(t, err, "未配置签名密钥时必须拒绝")
 }
 
+// uploadPartRecorder 记录 UploadPart 收到的参数与内容。
+type uploadPartRecorder struct {
+	storage.Storage
+	lastUploadID   string
+	lastPartNumber int32
+	lastPartBody   string
+}
+
+func (r *uploadPartRecorder) UploadPart(_ context.Context, ref storage.MultipartRef, number int32, body io.Reader) (*storage.PartInfo, error) {
+	r.lastUploadID = ref.UploadID
+	r.lastPartNumber = number
+	if body != nil {
+		b, err := io.ReadAll(body)
+		if err != nil {
+			return nil, err
+		}
+		r.lastPartBody = string(b)
+	}
+	return &storage.PartInfo{PartNumber: number, ETag: "mock-part-etag"}, nil
+}
+
 // TestHandlePresignedUploadPart 分片请求体应原样流式写入对应分片会话。
 func TestHandlePresignedUploadPart(t *testing.T) {
 	db := newTestDB(t)
-	st := &mockStorage{}
+	st := &uploadPartRecorder{}
 	fs, err := New(db, st, "test-bucket")
 	require.NoError(t, err)
 

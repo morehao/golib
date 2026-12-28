@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/morehao/golib/biz/gcontext/gincontext"
@@ -12,7 +13,7 @@ import (
 	"github.com/morehao/golib/storage"
 )
 
-// maxFormFieldBytes 单个非文件表单字段的最大字节数，防止恶意构造的超大字段占用内存。
+// maxFormFieldBytes 单个非文件表单字段的最大字节数。
 const maxFormFieldBytes = 1 << 20 // 1MB
 
 // @Tags 文件
@@ -21,35 +22,26 @@ const maxFormFieldBytes = 1 << 20 // 1MB
 // @Produce application/json
 // @Param file formData file true "上传文件"
 // @Param req formData uploadRequest true "表单字段"
-// @Success 200 {object} gincontext.DtoRender{data=fileRecordResponse}
+// @Success 200 {object} gincontext.DtoRender{data=fileDetailResponse}
 // @Router /files [post]
 //
 // 上传说明：对象 key 由服务端生成，客户端无法指定落点。文件内容经服务端代理写入
-// 存储，并由服务端边写边计数得到权威 size。表单用受控内存上限解析，超出部分自动
-// 落临时文件，堆占用与文件体积无关；请求体上限由 filestore.WithMaxUploadBytes 控制。
+// 存储，并由服务端边写边计数得到权威 size / SHA-256 / MIME。
+// content_hash 与 size 只是可选的预期值，不匹配会被拒绝。
 func handleUpload(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// 给整个请求体一个硬上限，避免无边界占用磁盘/带宽
 		if limit := fs.MaxUploadBytes(); limit > 0 {
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		}
-
-		// 用较小的内存上限解析 multipart：超出部分自动落临时文件，
-		// 避免默认 32MB 上限先把大文件搬进堆。
 		if err := c.Request.ParseMultipartForm(maxFormFieldBytes); err != nil {
 			failUpload(c, err)
 			return
 		}
 		defer func() { _ = c.Request.MultipartForm.RemoveAll() }()
 
-		// content_hash 允许出现在表单字段或 query 中（兼容历史行为）
 		contentHash := strings.TrimSpace(c.Query("content_hash"))
 		if v := strings.TrimSpace(c.Request.FormValue("content_hash")); v != "" {
 			contentHash = v
-		}
-		if contentHash == "" {
-			gincontext.Fail(c, fmt.Errorf("content_hash is required"))
-			return
 		}
 
 		fh, err := c.FormFile("file")
@@ -75,8 +67,7 @@ func handleUpload(fs *filestore.Store) gin.HandlerFunc {
 			failFileOp(c, fmt.Errorf("upload: %w", err))
 			return
 		}
-
-		gincontext.Success(c, toFileRecordResp(detail))
+		gincontext.Success(c, toFileResp(detail))
 	}
 }
 
@@ -90,72 +81,66 @@ func failUpload(c *gin.Context, err error) {
 	gincontext.Fail(c, fmt.Errorf("upload failed: %w", err))
 }
 
-// @Tags 文件
-// @Summary 检查文件是否存在
+// @Tags 上传任务
+// @Summary 创建上传任务
 // @accept application/json
 // @Produce application/json
-// @Param req body existsByHashRequest true "内容哈希"
-// @Success 200 {object} gincontext.DtoRender{data=existsByHashResponse}
-// @Router /files/exists-by-hash [post]
-func handleExistsByHash(fs *filestore.Store) gin.HandlerFunc {
+// @Param req body createUploadRequest true "创建上传任务"
+// @Success 200 {object} gincontext.DtoRender{data=uploadDetailResponse}
+// @Router /uploads [post]
+func handleCreateUpload(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var req existsByHashRequest
+		var req createUploadRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
 			return
 		}
-		exists, err := fs.ExistsByHash(c.Request.Context(), req.ContentHash)
-		if err != nil {
-			gincontext.Fail(c, err)
-			return
-		}
-
-		resp := existsByHashResponse{Exists: exists}
-		gincontext.Success(c, resp)
-	}
-}
-
-// @Tags 文件
-// @Summary 创建分片上传
-// @accept application/json
-// @Produce application/json
-// @Param req body createMultipartRequest true "创建分片上传"
-// @Success 200 {object} gincontext.DtoRender{data=createMultipartResponse}
-// @Router /files/multipart [post]
-func handleCreateMultipartUpload(fs *filestore.Store) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		var req createMultipartRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
-			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
-			return
-		}
-
-		detail, err := fs.CreateMultipartUpload(c.Request.Context(), filestore.CreateMultipartUploadRequest{
-			ContentHash: req.ContentHash,
-			Name:        req.Name,
-			Size:        req.Size,
-			MimeType:    req.MimeType,
+		up, err := fs.CreateUpload(c.Request.Context(), filestore.CreateUploadRequest{
+			Mode:         filestore.UploadMode(req.Mode),
+			Name:         req.Name,
+			Scene:        req.Scene,
+			ExpectedHash: req.ExpectedHash,
+			ExpectedSize: req.ExpectedSize,
 		})
 		if err != nil {
 			failFileOp(c, err)
 			return
 		}
-
-		gincontext.Success(c, createMultipartResponse{
-			FileID:            detail.ID,
-			MultipartUploadID: detail.MultipartUploadID,
-		})
+		gincontext.Success(c, toUploadResp(up))
 	}
 }
 
-// @Tags 文件
+// @Tags 上传任务
+// @Summary 获取上传任务详情
+// @accept application/json
+// @Produce application/json
+// @Param uploadID path string true "上传任务ID"
+// @Success 200 {object} gincontext.DtoRender{data=uploadDetailResponse}
+// @Router /uploads/{uploadID} [get]
+func handleGetUpload(fs *filestore.Store) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var uri uploadIDURI
+		if err := c.ShouldBindUri(&uri); err != nil {
+			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
+			return
+		}
+		up, err := fs.GetUpload(c.Request.Context(), uri.UploadID)
+		if err != nil {
+			gincontext.Fail(c, err)
+			return
+		}
+		gincontext.Success(c, toUploadResp(up))
+	}
+}
+
+// @Tags 上传任务
 // @Summary 获取上传分片地址
 // @accept application/json
 // @Produce application/json
-// @Param fileID path uint true "文件ID"
+// @Param uploadID path string true "上传任务ID"
 // @Param req body presignPartRequest true "分片上传"
 // @Success 200 {object} gincontext.DtoRender{data=presignURLResponse}
-// @Router /files/multipart/{fileID}/parts [post]
+// @Router /uploads/{uploadID}/parts [post]
 func handlePresignUploadPart(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req presignPartRequest
@@ -167,12 +152,11 @@ func handlePresignUploadPart(fs *filestore.Store) gin.HandlerFunc {
 			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
 			return
 		}
-		presigned, err := fs.PresignUploadPart(c.Request.Context(), req.FileID, req.PartNumber)
+		presigned, err := fs.PresignUploadPart(c.Request.Context(), req.UploadID, req.PartNumber)
 		if err != nil {
 			gincontext.Fail(c, err)
 			return
 		}
-
 		gincontext.Success(c, presignURLResponse{
 			URL:       presigned.URL,
 			Method:    presigned.Method,
@@ -182,55 +166,18 @@ func handlePresignUploadPart(fs *filestore.Store) gin.HandlerFunc {
 	}
 }
 
-// @Tags 文件
-// @Summary 完成分片上传
-// @accept application/json
-// @Produce application/json
-// @Param fileID path uint true "文件ID"
-// @Param req body completeMultipartRequest true "完成分片上传"
-// @Success 200 {object} gincontext.DtoRender{data=fileRecordResponse}
-// @Router /files/multipart/{fileID}/complete [post]
-func handleCompleteMultipartUpload(fs *filestore.Store) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		var req completeMultipartRequest
-		if err := gincontext.BindPathParams(c, &req); err != nil {
-			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
-			return
-		}
-		if err := c.ShouldBindJSON(&req); err != nil {
-			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
-			return
-		}
-		parts := make([]storage.PartInfo, len(req.Parts))
-		for i, p := range req.Parts {
-			parts[i] = storage.PartInfo{PartNumber: p.PartNumber, ETag: p.ETag}
-		}
-
-		detail, err := fs.CompleteMultipartUpload(c.Request.Context(), filestore.CompleteMultipartUploadRequest{
-			ID:    req.FileID,
-			Parts: parts,
-		})
-		if err != nil {
-			failFileOp(c, err)
-			return
-		}
-
-		gincontext.Success(c, toFileRecordResp(detail))
-	}
-}
-
-// @Tags 文件
+// @Tags 上传任务
 // @Summary 列出已上传分片
 // @accept application/json
 // @Produce application/json
-// @Param id path string true "文件ID"
+// @Param uploadID path string true "上传任务ID"
 // @Param max_parts query int false "单页最大分片数"
 // @Param part_number_marker query int false "从该分片号之后继续列举"
 // @Success 200 {object} gincontext.DtoRender{data=listPartsResponse}
-// @Router /files/{id}/parts [get]
+// @Router /uploads/{uploadID}/parts [get]
 func handleListParts(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var uri fileIDURI
+		var uri uploadIDURI
 		if err := c.ShouldBindUri(&uri); err != nil {
 			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
 			return
@@ -240,7 +187,6 @@ func handleListParts(fs *filestore.Store) gin.HandlerFunc {
 			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
 			return
 		}
-
 		var opts []storage.ListPartsOption
 		if query.MaxParts > 0 {
 			opts = append(opts, storage.WithMaxParts(query.MaxParts))
@@ -248,13 +194,11 @@ func handleListParts(fs *filestore.Store) gin.HandlerFunc {
 		if query.PartNumberMarker > 0 {
 			opts = append(opts, storage.WithPartNumberMarker(query.PartNumberMarker))
 		}
-
-		out, err := fs.ListParts(c.Request.Context(), uri.ID, opts...)
+		out, err := fs.ListParts(c.Request.Context(), uri.UploadID, opts...)
 		if err != nil {
 			gincontext.Fail(c, err)
 			return
 		}
-
 		parts := make([]presignedPartResponse, len(out.Parts))
 		for i, p := range out.Parts {
 			parts[i] = presignedPartResponse{PartNumber: int(p.PartNumber), ETag: p.ETag}
@@ -267,26 +211,77 @@ func handleListParts(fs *filestore.Store) gin.HandlerFunc {
 	}
 }
 
-// @Tags 文件
-// @Summary 取消分片上传
+// @Tags 上传任务
+// @Summary 完成上传任务
 // @accept application/json
 // @Produce application/json
-// @Param fileID path uint true "文件ID"
-// @Success 200 {object} gincontext.DtoRender
-// @Router /files/multipart/{fileID} [delete]
-func handleAbortMultipartUpload(fs *filestore.Store) gin.HandlerFunc {
+// @Param uploadID path string true "上传任务ID"
+// @Param req body completeUploadRequest true "完成上传"
+// @Success 200 {object} gincontext.DtoRender{data=fileDetailResponse}
+// @Router /uploads/{uploadID}/complete [post]
+func handleCompleteUpload(fs *filestore.Store) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		var uri multipartFileIDURI
+		var req completeUploadRequest
+		if err := gincontext.BindPathParams(c, &req); err != nil {
+			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
+			return
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
+			return
+		}
+		parts := make([]storage.PartInfo, len(req.Parts))
+		for i, p := range req.Parts {
+			parts[i] = storage.PartInfo{PartNumber: p.PartNumber, ETag: p.ETag}
+		}
+		detail, err := fs.CompleteUpload(c.Request.Context(), filestore.CompleteUploadRequest{
+			ID:    req.UploadID,
+			Parts: parts,
+		})
+		if err != nil {
+			failFileOp(c, err)
+			return
+		}
+		gincontext.Success(c, toFileResp(detail))
+	}
+}
+
+// @Tags 上传任务
+// @Summary 取消上传任务
+// @accept application/json
+// @Produce application/json
+// @Param uploadID path string true "上传任务ID"
+// @Success 200 {object} gincontext.DtoRender
+// @Router /uploads/{uploadID} [delete]
+func handleAbortUpload(fs *filestore.Store) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var uri uploadIDURI
 		if err := c.ShouldBindUri(&uri); err != nil {
 			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
 			return
 		}
-
-		if err := fs.AbortMultipartUpload(c.Request.Context(), uri.FileID); err != nil {
+		if err := fs.AbortUpload(c.Request.Context(), uri.UploadID); err != nil {
 			gincontext.Fail(c, err)
 			return
 		}
-
 		gincontext.Success(c, nil)
 	}
+}
+
+func toUploadResp(u *filestore.UploadTask) uploadDetailResponse {
+	resp := uploadDetailResponse{
+		UploadID:     u.ID,
+		FileID:       u.FileID,
+		Mode:         string(u.Mode),
+		Status:       string(u.Status),
+		Name:         u.Name,
+		Scene:        u.Scene,
+		ExpectedHash: u.ExpectedHash,
+		ExpectedSize: u.ExpectedSize,
+		ExpiresAt:    u.ExpiresAt.Format(time.RFC3339),
+	}
+	if u.CompletedAt != nil {
+		resp.CompletedAt = u.CompletedAt.Format(time.RFC3339)
+	}
+	return resp
 }

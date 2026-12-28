@@ -60,21 +60,18 @@ func WithoutAutoMigrate() StoreOption {
 // 段），预签名 URL 不绑定 app。行为与未引入多业务线隔离前完全一致，无 app
 // 上下文亦可正常上传/查询。
 //
-// 传 WithAppScope() 后，New 会为 core_file_blob / core_file 注册 gormdao 租户
-// 回调，并启用 app 维度的存储落点与预签名绑定：
+// 传 WithAppScope() 后，New 会为 core_file / core_file_upload 注册 gormdao 租户
+// 回调，并启用 app 维度的预签名绑定：
 //
 //   - 读/写/删自动按 ctx 中的 app 收敛，ctx 缺 app 时 fail-closed 返回
 //     gormplugin.ErrAppMissing（上传路径在触达存储前即报错）；
 //
 //   - Create 自动把 ctx 中的 app 写入 app_id；
 //
-//   - object key 变为 files/<app>/<id[:2]>/<id>，不同业务线的物理对象落在各自
-//     前缀下；
-//
 //   - 预签名 token 绑定 app，消费端按 ctx app 校验，防跨 app 转发 URL 越权读写；
 //
-//   - 唯一键 uk_app_content_hash(app_id,content_hash) 把去重收敛到 app 内，跨 app
-//     同内容各存一份、互不共享。
+//   - core_file_blob 是全局共享内容，不注册 AppScope：同一存储域内所有应用
+//     共享一份已登记内容，content_hash 全局唯一（去重跨应用共享）。
 //
 // 多业务线接入示例：
 //

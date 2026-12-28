@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/morehao/golib/dbaccess/dbgorm/driver/sqlite"
+	"github.com/morehao/golib/storage"
+	_ "github.com/morehao/golib/storage/driver/local"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -24,36 +26,32 @@ func TestSingleton_NotInitialized_Panics(t *testing.T) {
 func TestSingleton_InitAndUse(t *testing.T) {
 	resetSingleton()
 	db := newTestDB(t)
-	Init(db, &mockStorage{}, "test-bucket")
+	st, err := storage.New(storage.DriverLocal, storage.Config{BaseDir: t.TempDir()})
+	require.NoError(t, err)
+	Init(db, st, "test-bucket")
 
 	fs := Default()
 	require.NotNil(t, fs)
 
 	detail, err := Upload(testCtx(), UploadRequest{
-		ContentHash: "singleton-hash",
-		Name:        "a.txt",
-		Size:        10,
-		Reader:      strings.NewReader("singleton"),
+		Name:   "a.txt",
+		Reader: strings.NewReader("singleton"),
 	})
 	require.NoError(t, err)
-	require.Equal(t, "singleton-hash", detail.ContentHash)
+	require.Equal(t, sha256Of("singleton"), detail.ContentHash)
 
 	got, err := Get(testCtx(), detail.ID)
 	require.NoError(t, err)
 	require.Equal(t, detail.ID, got.ID)
-	found, hit, err := FindByHash(testCtx(), "singleton-hash")
-	require.NoError(t, err)
-	require.True(t, hit)
-	require.Equal(t, "singleton-hash", found.ContentHash)
 }
 
 func TestSingleton_Init_Idempotent(t *testing.T) {
 	resetSingleton()
 	db := newTestDB(t)
-	Init(db, &mockStorage{}, "test-bucket")
+	Init(db, nil, "test-bucket")
 	fs1 := Default()
 
-	Init(db, &mockStorage{}, "other-bucket")
+	Init(db, nil, "other-bucket")
 	fs2 := Default()
 	require.Same(t, fs1, fs2)
 }
@@ -73,6 +71,6 @@ func TestSingleton_InitFailure_Panics(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Panics(t, func() {
-		Init(roDB, &mockStorage{}, "test-bucket")
+		Init(roDB, nil, "test-bucket")
 	})
 }

@@ -3,13 +3,18 @@ package filestore
 import "errors"
 
 var (
-	ErrUploadInProgress   = errors.New("filestore: upload in progress")
-	ErrFileNotFound       = errors.New("filestore: file not found")
-	ErrInvalidArgument    = errors.New("filestore: invalid argument")
+	// ErrUploadInProgress 上传任务正在被其他请求处理（并发 complete 的输家会拿到它）。
+	ErrUploadInProgress = errors.New("filestore: upload in progress")
+	ErrFileNotFound     = errors.New("filestore: file not found")
+	// ErrUploadNotFound 上传任务不存在（含属于其他应用、被软删除的任务）。
+	ErrUploadNotFound  = errors.New("filestore: upload not found")
+	ErrUploadExpired   = errors.New("filestore: upload expired")
+	ErrUploadNotActive = errors.New("filestore: upload not active")
+	ErrInvalidArgument = errors.New("filestore: invalid argument")
+	// ErrNotMultipartUpload 对非分片上传任务调用了分片专属操作。
 	ErrNotMultipartUpload = errors.New("filestore: not a multipart upload")
+	// ErrUploadModeMismatch 上传模式与接口不匹配（如对 presigned 任务调用分片签名）。
+	ErrUploadModeMismatch = errors.New("filestore: upload mode mismatch")
 	ErrHashMismatch       = errors.New("filestore: content hash mismatch")
-	// ErrContentExists 内容去重命中：同名内容已存在，无需再次上传。
-	ErrContentExists = errors.New("filestore: content already exists")
-	// ErrSizeMismatch 分片合并后的实际大小与创建会话时声明的 size 不一致。
-	ErrSizeMismatch = errors.New("filestore: size mismatch")
+	ErrSizeMismatch       = errors.New("filestore: size mismatch")
 )

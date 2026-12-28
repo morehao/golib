@@ -18,6 +18,34 @@ const (
 	presignExpiresQuery = "expires"
 )
 
+// @Tags 上传任务
+// @Summary 获取预签名直传地址
+// @accept application/json
+// @Produce application/json
+// @Param uploadID path string true "上传任务ID"
+// @Success 200 {object} gincontext.DtoRender{data=presignURLResponse}
+// @Router /uploads/{uploadID}/presign-url [post]
+func handlePresignPut(fs *filestore.Store) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var uri uploadIDURI
+		if err := c.ShouldBindUri(&uri); err != nil {
+			gincontext.Fail(c, fmt.Errorf("invalid request: %w", err))
+			return
+		}
+		presigned, err := fs.PresignPut(c.Request.Context(), uri.UploadID)
+		if err != nil {
+			gincontext.Fail(c, err)
+			return
+		}
+		gincontext.Success(c, presignURLResponse{
+			URL:       presigned.URL,
+			Method:    presigned.Method,
+			Headers:   presigned.Headers,
+			ExpiresIn: int(fs.GetExpiry().Seconds()),
+		})
+	}
+}
+
 // handlePresignedPut 消费预签名 PUT URL。
 //
 // 同一个 URL 端点承载两种 op（由 token 内的签名载荷决定，客户端无法伪造或越权）：

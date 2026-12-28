@@ -1,148 +1,100 @@
 package filestore
 
 import (
-	"context"
-	"io"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestUploadByHashLifecycle(t *testing.T) {
-	ctx := testCtx()
-	fs := newLocalStore(t, t.TempDir())
-	hash := sha256Of("data")
-	req := UploadByHashRequest{ContentHash: hash, Name: "copy", Size: 4, Scene: "second"}
-	f, hit, err := fs.UploadByHash(ctx, req)
+// TestGlobalDedup_TwoAppsSameBytes 两个应用以不同名称上传相同字节：
+// 一个 Blob、两个 File，名称独立，MIME 一致。
+func TestGlobalDedup_TwoAppsSameBytes(t *testing.T) {
+	fs := newLocalSignedStore(t)
+	content := "same-bytes"
+	ctxA := testCtxForApp("app-a")
+	ctxB := testCtxForApp("app-b")
+
+	fa, err := fs.Upload(ctxA, UploadRequest{Name: "a.txt", Reader: strings.NewReader(content)})
 	require.NoError(t, err)
-	require.False(t, hit)
-	require.Nil(t, f)
-	original := seedUpload(t, fs, hash, "data", 4)
-	req.Size = 5
-	_, _, err = fs.UploadByHash(ctx, req)
+	fb, err := fs.Upload(ctxB, UploadRequest{Name: "b.txt", Reader: strings.NewReader(content)})
+	require.NoError(t, err)
+
+	require.Equal(t, fa.BlobID, fb.BlobID)
+	require.NotEqual(t, fa.ID, fb.ID)
+	require.Equal(t, "a.txt", fa.Name)
+	require.Equal(t, "b.txt", fb.Name)
+	require.Equal(t, fa.MimeType, fb.MimeType)
+	require.Equal(t, fa.ContentHash, fb.ContentHash)
+
+	// 同 app 可多次引用同一 Blob。
+	fa2, err := fs.Upload(ctxA, UploadRequest{Name: "a-copy.txt", Reader: strings.NewReader(content)})
+	require.NoError(t, err)
+	require.Equal(t, fa.BlobID, fa2.BlobID)
+	require.NotEqual(t, fa.ID, fa2.ID)
+
+	var blobs int64
+	require.NoError(t, fs.blobDAO.DB(testCtx()).Model(&blobEntity{}).Count(&blobs).Error)
+	require.EqualValues(t, 1, blobs, "全局应只有一条 Blob")
+}
+
+// TestSameSizeDifferentContent 同大小不同内容：各自独立 Blob。
+func TestSameSizeDifferentContent(t *testing.T) {
+	fs, _ := newCountingStore(t)
+	ctx := testCtx()
+	a, err := fs.Upload(ctx, UploadRequest{Name: "a", Reader: strings.NewReader("AAAA")})
+	require.NoError(t, err)
+	b, err := fs.Upload(ctx, UploadRequest{Name: "b", Reader: strings.NewReader("BBBB")})
+	require.NoError(t, err)
+	require.NotEqual(t, a.BlobID, b.BlobID)
+	require.NotEqual(t, a.ContentHash, b.ContentHash)
+	require.Equal(t, a.Size, b.Size)
+}
+
+// TestReuse_CreatesNewReference Reuse 以已授权 sourceFileID 创建新 File，复用同一 Blob。
+func TestReuse_CreatesNewReference(t *testing.T) {
+	fs := newLocalSignedStore(t)
+	ctxA := testCtxForApp("app-a")
+	src, err := fs.Upload(ctxA, UploadRequest{Name: "src.txt", Reader: strings.NewReader("reuse-me")})
+	require.NoError(t, err)
+
+	copied, err := fs.Reuse(ctxA, src.ID, "new-name.txt", "new-scene")
+	require.NoError(t, err)
+	require.NotEqual(t, src.ID, copied.ID)
+	require.Equal(t, src.BlobID, copied.BlobID)
+	require.Equal(t, "new-name.txt", copied.Name)
+	require.Equal(t, "new-scene", copied.Scene)
+	require.Equal(t, src.ContentHash, copied.ContentHash)
+}
+
+// TestReuse_CrossAppDenied 仅知道其他应用的 FileID 无法复用。
+func TestReuse_CrossAppDenied(t *testing.T) {
+	fs := newLocalSignedStore(t)
+	ctxA := testCtxForApp("app-a")
+	ctxB := testCtxForApp("app-b")
+	src, err := fs.Upload(ctxA, UploadRequest{Name: "secret.txt", Reader: strings.NewReader("secret")})
+	require.NoError(t, err)
+
+	_, err = fs.Reuse(ctxB, src.ID, "steal.txt", "")
+	require.ErrorIs(t, err, ErrFileNotFound)
+}
+
+// TestReuse_NotFound source 不存在时 ErrFileNotFound。
+func TestReuse_NotFound(t *testing.T) {
+	fs := newLocalSignedStore(t)
+	_, err := fs.Reuse(testCtxForApp("app-a"), "no-such", "x", "")
+	require.ErrorIs(t, err, ErrFileNotFound)
+}
+
+// TestRegisterBlob_SizeMismatch 同 content_hash 已登记但大小不一致 → ErrSizeMismatch。
+func TestRegisterBlob_SizeMismatch(t *testing.T) {
+	fs, _ := newCountingStore(t)
+	ctx := testCtx()
+	content := "abc"
+	hash := sha256Of(content)
+	require.NoError(t, fs.blobDAO.Insert(ctx, &blobEntity{
+		ContentHash: hash, Size: 999, MimeType: "text/plain", StorageURI: "file:///bucket/x",
+	}))
+	_, err := fs.Upload(ctx, UploadRequest{Name: "x", Reader: strings.NewReader(content)})
 	require.ErrorIs(t, err, ErrSizeMismatch)
-	req.Size = 0
-	f, hit, err = fs.UploadByHash(ctx, req)
-	require.NoError(t, err)
-	require.True(t, hit)
-	require.NotEqual(t, original.ID, f.ID)
-	require.Equal(t, original.BlobID, f.BlobID)
-	require.Equal(t, req.Name, f.Name)
-	require.Equal(t, req.Scene, f.Scene)
-	require.Equal(t, FileStatusCompleted, f.Status)
-	require.Equal(t, int64(4), f.Size)
-	// Force the tie-breaker for both lookup paths.
-	require.NoError(t, fs.fileDAO.DB(ctx).Model(&fileEntity{}).Where("blob_id = ?", f.BlobID).Update("created_at", time.Unix(1000, 0)).Error)
-	found, ok, err := fs.FindByHash(ctx, hash)
-	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, max(f.ID, original.ID), found.ID)
-	id, err := fs.FindIDByStorageURI(ctx, f.StorageURI)
-	require.NoError(t, err)
-	require.Equal(t, found.ID, id)
-	require.NoError(t, fs.Delete(ctx, original.ID))
-	rc, _, err := fs.Open(ctx, f.ID)
-	require.NoError(t, err)
-	data, err := io.ReadAll(rc)
-	require.NoError(t, err)
-	require.NoError(t, rc.Close())
-	require.Equal(t, "data", string(data))
-	require.NoError(t, fs.Delete(ctx, f.ID))
-	ok, err = fs.ExistsByHash(ctx, hash)
-	require.NoError(t, err)
-	require.False(t, ok)
-}
-
-func TestPendingAndAbandonedBlob(t *testing.T) {
-	ctx := testCtx()
-	fs, err := New(newTestDB(t), &mockStorage{}, "bucket", WithAppScope())
-	require.NoError(t, err)
-	req := CreateMultipartUploadRequest{ContentHash: "wait", Size: 10}
-	pending, err := fs.CreateMultipartUpload(ctx, req)
-	require.NoError(t, err)
-	miss := func() {
-		f, ok, err := fs.FindByHash(ctx, req.ContentHash)
-		require.NoError(t, err)
-		require.False(t, ok)
-		require.Nil(t, f)
-		_, ok, err = fs.UploadByHash(ctx, UploadByHashRequest{ContentHash: req.ContentHash})
-		require.NoError(t, err)
-		require.False(t, ok)
-	}
-	miss()
-	_, err = fs.CreateMultipartUpload(ctx, req)
-	require.ErrorIs(t, err, ErrUploadInProgress)
-	_, err = fs.Upload(ctx, UploadRequest{ContentHash: req.ContentHash, Reader: strings.NewReader("data")})
-	require.ErrorIs(t, err, ErrUploadInProgress)
-	_, err = fs.RecordUploaded(ctx, RecordUploadedRequest{ContentHash: req.ContentHash, Size: 10, Key: "candidate"})
-	require.ErrorIs(t, err, ErrUploadInProgress)
-	require.NoError(t, fs.fileDAO.UpdateMap(ctx, pending.ID, map[string]any{"status": FileStatusMerging}))
-	miss()
-	require.NoError(t, fs.fileDAO.UpdateMap(ctx, pending.ID, map[string]any{"status": FileStatusUploading}))
-	require.NoError(t, fs.AbortMultipartUpload(ctx, pending.ID))
-	miss()
-	f := seedUpload(t, fs, "wait", "data", 10)
-	require.NotEqual(t, pending.BlobID, f.BlobID)
-	_, hit, err := fs.UploadByHash(testCtxForApp("other"), UploadByHashRequest{ContentHash: "wait"})
-	require.NoError(t, err)
-	require.False(t, hit)
-	_, _, err = fs.UploadByHash(context.Background(), UploadByHashRequest{ContentHash: "wait"})
-	require.Error(t, err)
-}
-
-func TestConcurrentReferenceChanges(t *testing.T) {
-	ctx := testCtx()
-	db := newTestDB(t)
-	pool, err := db.DB()
-	require.NoError(t, err)
-	// Each SQLite in-memory connection owns a distinct database.
-	pool.SetMaxOpenConns(1)
-	fs, err := New(db, &mockStorage{}, "bucket")
-	require.NoError(t, err)
-	for _, op := range []string{"delete", "complete"} {
-		t.Run(op, func(t *testing.T) {
-			var change func() error
-			if op == "delete" {
-				f := seedUpload(t, fs, op, "file", 4)
-				change = func() error { return fs.Delete(ctx, f.ID) }
-			} else {
-				f, err := fs.CreateMultipartUpload(ctx, CreateMultipartUploadRequest{ContentHash: op, Size: 4})
-				require.NoError(t, err)
-				change = func() error {
-					_, e := fs.CompleteMultipartUpload(ctx, CompleteMultipartUploadRequest{ID: f.ID})
-					return e
-				}
-			}
-			done := make(chan error, 1)
-			go func() { done <- change() }()
-			copy, hit, err := fs.UploadByHash(ctx, UploadByHashRequest{ContentHash: op})
-			require.NoError(t, <-done)
-			require.NoError(t, err)
-			if hit {
-				_, err = fs.Get(ctx, copy.ID)
-				require.NoError(t, err)
-			} else {
-				require.Nil(t, copy)
-			}
-			exists, err := fs.ExistsByHash(ctx, op)
-			require.NoError(t, err)
-			require.Equal(t, hit || op == "complete", exists)
-		})
-	}
-}
-
-func TestOrphanBlobCannotBeReused(t *testing.T) {
-	ctx := testCtx()
-	fs, err := New(newTestDB(t), &mockStorage{}, "bucket")
-	require.NoError(t, err)
-	original := seedUpload(t, fs, "orphan", "original", 9)
-	require.NoError(t, fs.fileDAO.Delete(ctx, original.ID, ""))
-	_, hit, err := fs.UploadByHash(ctx, UploadByHashRequest{ContentHash: "orphan"})
-	require.NoError(t, err)
-	require.False(t, hit)
-	replacement := seedUpload(t, fs, "orphan", "new", 9)
-	require.NotEqual(t, original.BlobID, replacement.BlobID)
-	require.NotEqual(t, original.StorageURI, replacement.StorageURI)
 }
