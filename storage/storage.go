@@ -49,20 +49,41 @@ type MultipartCleaner interface {
 
 // Ext 不常用或场景特殊的操作，driver 对不支持的方法可返回 ErrNotSupported。
 type Ext interface {
+	CapabilityProvider
+	ObjectInspector
+	ObjectCopier
+	Presigner
+	PathProvider
+}
+
+type CapabilityProvider interface {
 	// Caps 声明本 driver 的能力与协议硬限制。上层据此决定降级或拒绝，
 	// 而不是静默尝试后在运行时才发现不支持。
 	Caps() Caps
+}
+
+type ObjectInspector interface {
 	HeadObject(ctx context.Context, bucket, key string) (*ObjectInfo, error)
+}
+
+type ObjectCopier interface {
 	CopyObject(ctx context.Context, srcBucket, srcKey, dstBucket, dstKey string) error
+}
+
+type Presigner interface {
 	// PresignGetObject / PresignPutObject / PresignUploadPartObject 返回
 	// 预签名请求而非裸 URL：签名可能覆盖 Content-Type、Content-MD5、
 	// X-Amz-Meta-* 等头，调用方必须原样发送 PresignedRequest.Headers，
 	// 否则服务端返回 SignatureDoesNotMatch。
 	PresignGetObject(ctx context.Context, bucket, key string, ttl time.Duration, opts ...GetOption) (*PresignedRequest, error)
 	PresignPutObject(ctx context.Context, bucket, key string, ttl time.Duration, opts ...PutOption) (*PresignedRequest, error)
+	// 分片预签名保留 PutOption 签名兼容性，内置驱动传入选项时返回 ErrNotSupported。
 	// PresignUploadPartObject 为分片上传的单个分片生成预签名请求。
 	// S3 兼容后端签发指向 UploadPart 的 SigV4 URL；local 后端签发指向
 	// 本服务分片消费端点的 URL（token 内绑定 upload_id 与 part_number）。
 	PresignUploadPartObject(ctx context.Context, ref MultipartRef, number int32, ttl time.Duration, opts ...PutOption) (*PresignedRequest, error)
+}
+
+type PathProvider interface {
 	PathBuilder() PathBuilder
 }

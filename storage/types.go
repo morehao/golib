@@ -114,3 +114,16 @@ type DeleteFailure struct {
 func (e *BulkDeleteError) Error() string {
 	return fmt.Sprintf("storage: %d object(s) failed to delete", len(e.Failures))
 }
+
+// DeleteBatchError 区分结果未知的请求和未提交的后续批次。
+// 已确认的单项失败可通过 errors.As 提取 *BulkDeleteError。
+type DeleteBatchError struct {
+	Unknown []string
+	Pending []string
+	Err     error
+}
+
+func (e *DeleteBatchError) Error() string {
+	return fmt.Sprintf("storage: delete results unknown for %d keys, %d pending: %v", len(e.Unknown), len(e.Pending), e.Err)
+}
+func (e *DeleteBatchError) Unwrap() error { return e.Err }

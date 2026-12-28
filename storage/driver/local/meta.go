@@ -1,9 +1,11 @@
 package local
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,15 +34,19 @@ func writeMeta(baseDir, bucket, key string, m *metaFile) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(m, "", "  ")
+	data, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p, data, 0o644)
+	return atomicWrite(p, data)
 }
 
 func readMeta(baseDir, bucket, key string) (*metaFile, error) {
 	p := metaPath(baseDir, bucket, key)
+	return decodeMeta(p)
+}
+
+func decodeMeta(p string) (*metaFile, error) {
 	data, err := os.ReadFile(p)
 	if err != nil {
 		return nil, fmt.Errorf("read meta: %w", err)
@@ -53,6 +59,10 @@ func readMeta(baseDir, bucket, key string) (*metaFile, error) {
 }
 
 func syncMeta(baseDir, bucket, key, dataPath, contentType string, metadata map[string]string) (*metaFile, error) {
+	return syncMetaContext(context.Background(), baseDir, bucket, key, dataPath, contentType, metadata)
+}
+
+func syncMetaContext(ctx context.Context, baseDir, bucket, key, dataPath, contentType string, metadata map[string]string) (*metaFile, error) {
 	fi, err := os.Stat(dataPath)
 	if err != nil {
 		return nil, err
@@ -60,8 +70,25 @@ func syncMeta(baseDir, bucket, key, dataPath, contentType string, metadata map[s
 	fileMtime := fi.ModTime()
 	fileSize := fi.Size()
 
-	existing, _ := readMeta(baseDir, bucket, key)
-	if existing != nil && existing.DataMtime.Equal(fileMtime) && existing.DataSize == fileSize {
+	existing, readErr := readMeta(baseDir, bucket, key)
+	if readErr == nil && (existing.Key != key || existing.ETag == "") {
+		readErr = errors.New("incomplete metadata")
+	}
+	if readErr != nil {
+		var pe *os.PathError
+		if errors.As(readErr, &pe) && !errors.Is(readErr, os.ErrNotExist) {
+			return nil, readErr
+		}
+		attrs, err := decodeMeta(metaPath(baseDir, bucket, key) + ".attrs")
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if attrs != nil && (attrs.Key != key || attrs.ContentType == "") {
+			return nil, fmt.Errorf("invalid attributes for %q", key)
+		}
+		existing = attrs
+	}
+	if readErr == nil && existing.DataMtime.Equal(fileMtime) && existing.DataSize == fileSize {
 		// 缓存新鲜：无显式属性时直接复用；带了显式属性（如 PutObject 覆盖写）则按显式值更新，
 		// 否则调用方传进来的 ContentType/Metadata 会被静默忽略。
 		if (contentType == "" || contentType == existing.ContentType) && len(metadata) == 0 {
@@ -80,7 +107,7 @@ func syncMeta(baseDir, bucket, key, dataPath, contentType string, metadata map[s
 		return &updated, nil
 	}
 
-	etag, readSize, err := computeETag(dataPath)
+	etag, readSize, err := computeETagContext(ctx, dataPath)
 	if err != nil {
 		return nil, err
 	}
@@ -99,6 +126,9 @@ func syncMeta(baseDir, bucket, key, dataPath, contentType string, metadata map[s
 	// 它们只关心「数据文件是否变了」，传空值不代表要清空 ContentType/Metadata
 	//（否则一次 CopyObject/外部改动就会把对象元数据抹成 octet-stream + {}）。
 	if existing != nil {
+		if readErr != nil && !existing.LastModified.IsZero() {
+			meta.LastModified = existing.LastModified
+		}
 		if meta.ContentType == "" {
 			meta.ContentType = existing.ContentType
 		}
