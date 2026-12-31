@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 )
 
 // RecoverFunc 包装一个 actor 的 run 回调，自动捕获 panic 并规范化为 error 返回。
@@ -27,14 +28,15 @@ func RecoverFunc(run func(ctx context.Context) error) func(ctx context.Context) 
 	}
 }
 
-// panicErr 将 recover 到的值规范化为 error。
+// panicErr 将 recover 到的值规范化为带调用栈的 error。
 func panicErr(r any) error {
+	stack := debug.Stack()
 	switch v := r.(type) {
 	case error:
-		return v
+		return fmt.Errorf("panic: %w\n%s", v, stack)
 	case string:
-		return fmt.Errorf("panic: %s", v)
+		return fmt.Errorf("panic: %s\n%s", v, stack)
 	default:
-		return fmt.Errorf("panic: %v", v)
+		return fmt.Errorf("panic: %v\n%s", v, stack)
 	}
 }

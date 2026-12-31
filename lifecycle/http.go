@@ -41,6 +41,20 @@ func WithListener(ln net.Listener) HTTPOption {
 	}
 }
 
+// AddHTTPServer 将 http.Server 作为 actor 接入生命周期。
+//
+// 监听失败、非生命周期触发的服务关闭、HTTP Shutdown 超时都会返回 error，
+// 从而触发整体退出；退出时会等待 RunHTTPServer 完成 Shutdown 后再释放后续资源。
+func (l *LifeCycle) AddHTTPServer(name string, srv *http.Server, opts ...HTTPOption) {
+	if l == nil || srv == nil {
+		return
+	}
+	opts = append(append([]HTTPOption(nil), opts...), WithLifeCycle(l))
+	l.AddActor(name, func(context.Context) error {
+		return RunHTTPServer(srv, opts...)
+	}, nil)
+}
+
 // RunHTTPServer 启动一个 http.Server，并在生命周期退出时调用 Shutdown 优雅关闭。
 //
 // 与裸 http.ListenAndServe 的区别：退出时会等待宽限时间内所有在途请求处理完毕，
@@ -50,17 +64,23 @@ func WithListener(ln net.Listener) HTTPOption {
 // 注意：不要再把同一个 srv 注册为 lifecycle 的 OrderServer closer
 // （AddCloser/AddCloseFunc），否则会与内部的 Shutdown 编排重复关闭。
 //
-// 返回时机为 HTTP server 已确定关闭（Shutdown 完成）或监听退出出错；因此应放在
-// goroutine 中调用，配合主流程 lc.Wait() 阻塞，阻塞结束即代表 HTTP 已安全下线。
-// 退出编排会等待所有运行中的 RunHTTPServer 完成 Shutdown 后才继续（与 actor 用法
-// 的 waitActors 等价），所以 goroutine 用法同样保证先 Shutdown 再退出进程。
-func RunHTTPServer(srv *http.Server, opts ...HTTPOption) error {
+// 推荐通过 AddHTTPServer 接入生命周期。直接调用时返回时机为 HTTP server 已确定
+// 关闭（Shutdown 完成）或监听/运行出错；服务异常会通知生命周期触发退出。
+// 退出编排会等待所有运行中的 RunHTTPServer 完成 Shutdown 后才继续，因此放在
+// goroutine 中配合 Run/Wait 的旧用法仍然可用，并保证先 Shutdown 再释放后续资源。
+func RunHTTPServer(srv *http.Server, opts ...HTTPOption) (err error) {
 	h := &httpServerHandler{lc: Default()}
 	for _, opt := range opts {
 		opt(h)
 	}
 
 	lc := h.lc
+	if lc == nil {
+		lc = Default()
+	}
+	if srv == nil {
+		return errors.New("lifecycle: nil http server")
+	}
 	timeout := h.httpTimeout
 	if timeout <= 0 {
 		timeout = lc.HTTPTimeout()
@@ -68,6 +88,13 @@ func RunHTTPServer(srv *http.Server, opts ...HTTPOption) error {
 
 	// 登记为退出编排要等待的 HTTP server（goroutine 用法），返回后注销。
 	defer lc.trackHTTPServer()()
+	// 服务异常需要主动通知生命周期，避免 goroutine 用法只把错误交给调用方后
+	// 主流程仍阻塞在 Wait/Run 上。
+	defer func() {
+		if err != nil {
+			lc.fail(err)
+		}
+	}()
 
 	serve := srv.ListenAndServe
 	if h.listener != nil {
@@ -89,8 +116,15 @@ func RunHTTPServer(srv *http.Server, opts ...HTTPOption) error {
 		select {
 		case <-lc.Done():
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
-			return srv.Shutdown(ctx)
+			shutdownErr := srv.Shutdown(ctx)
+			cancel()
+			if shutdownErr == nil {
+				return nil
+			}
+			if errors.Is(shutdownErr, context.DeadlineExceeded) {
+				return fmt.Errorf("%w: http server shutdown: %w", ErrShutdownTimeout, shutdownErr)
+			}
+			return fmt.Errorf("lifecycle: http server shutdown: %w", shutdownErr)
 
 		case err := <-errCh:
 			if err != nil {
