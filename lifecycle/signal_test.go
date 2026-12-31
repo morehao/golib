@@ -2,7 +2,6 @@ package lifecycle
 
 import (
 	"bufio"
-	"context"
 	"fmt"
 	"io"
 	"net"
@@ -63,9 +62,7 @@ func TestLifecycleSignalHelperProcess(t *testing.T) {
 	switch mode {
 	case "actor":
 		// 完成标准 1：RunHTTPServer 作为 actor。
-		lc.AddActor("http", func(ctx context.Context) error {
-			return RunHTTPServer(srv, WithLifeCycle(lc), WithListener(ln))
-		}, nil)
+		lc.AddHTTPServer("http", srv, WithListener(ln))
 	case "goroutine":
 		// 完成标准 2：README 的普通 goroutine 用法。
 		go func() { _ = RunHTTPServer(srv, WithLifeCycle(lc), WithListener(ln)) }()
@@ -204,6 +201,6 @@ func TestShutdown_ClosesDoneChannel(t *testing.T) {
 	default:
 		t.Fatal("Context() should be cancelled after shutdown")
 	}
-	// 重复调用安全（closeCh 幂等）。
-	closeCh(lc.chExit)
+	// 重复调用安全。
+	lc.Exit()
 }

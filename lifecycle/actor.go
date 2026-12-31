@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
+
+	"github.com/morehao/golib/glog"
 )
 
 // actor 由 AddActor 注册，提供独立的 run/cancel 对。
@@ -39,14 +41,16 @@ func startActor(a *actor, ctx context.Context, errCh chan<- error) {
 	}()
 }
 
-// stopActor 并发调用单个 actor 的 cancel，捕获 panic。
-func stopActor(a *actor) {
+// stopActor 并发调用单个 actor 的 cancel，记录并传播 panic。
+func stopActor(lc *LifeCycle, a *actor) {
 	if a.cancel == nil {
 		return
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			_ = panicErr(r)
+			err := fmt.Errorf("lifecycle: actor %q cancel panic: %w", a.name, panicErr(r))
+			glog.Errorf(context.Background(), "%v", err)
+			lc.fail(err)
 		}
 	}()
 	a.cancel()

@@ -36,7 +36,7 @@ func (s *closerSet) add(stage int, c io.Closer) {
 	s.items = append(s.items, closerItem{stage: stage, c: c})
 }
 
-// run 按 stage 升序执行所有收尾动作；stage 相同则按注册顺序。
+// run 按 stage 升序执行所有收尾动作；stage 相同的动作并发执行，不保证注册顺序。
 // 返回的 done 在整个收尾完成时关闭，供外部等待。重复调用不重复执行。
 func (s *closerSet) run() <-chan struct{} {
 	s.once.Do(func() {

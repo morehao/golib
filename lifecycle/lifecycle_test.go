@@ -41,9 +41,39 @@ func TestExit_ClosesDoneChannel(t *testing.T) {
 	lc.Exit() // 重复调用安全
 }
 
+func TestExit_ConcurrentIsIdempotent(t *testing.T) {
+	const (
+		rounds  = 100
+		workers = 32
+	)
+	for round := 0; round < rounds; round++ {
+		lc := New()
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				lc.Exit()
+			}()
+		}
+
+		close(start)
+		wg.Wait()
+
+		select {
+		case <-lc.Done():
+		default:
+			t.Fatalf("round %d: Done() should be closed after concurrent Exit calls", round)
+		}
+		assert.ErrorIs(t, context.Cause(lc.Context()), context.Canceled)
+	}
+}
+
 func TestContext_CancelledOnExit(t *testing.T) {
 	lc := New()
-	lc.cancel()
+	lc.Exit()
 	select {
 	case <-lc.Context().Done():
 	default:
@@ -70,6 +100,51 @@ func TestCloser_ExecutesByStageOrder(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, []int{OrderServer, OrderApp, OrderStorage}, order)
+}
+
+func TestCloser_SameStageRunsConcurrently(t *testing.T) {
+	lc := New()
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	nextStageDone := make(chan struct{})
+
+	for i := 0; i < 2; i++ {
+		lc.AddCloseFunc(OrderServer, func() error {
+			started <- struct{}{}
+			<-release
+			return nil
+		})
+	}
+	lc.AddCloseFunc(OrderApp, func() error {
+		close(nextStageDone)
+		return nil
+	})
+
+	done := lc.closers.run()
+	for i := 0; i < 2; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatal("same-stage closers should run concurrently")
+		}
+	}
+	select {
+	case <-nextStageDone:
+		t.Fatal("next stage started before same-stage closers finished")
+	default:
+	}
+
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("closers did not finish")
+	}
+	select {
+	case <-nextStageDone:
+	default:
+		t.Fatal("next stage should run after previous stage finished")
+	}
 }
 
 func TestCloser_AvoidsDoubleRun(t *testing.T) {
@@ -128,7 +203,7 @@ func TestStartActor_HonorsContextCancellation(t *testing.T) {
 	errCh := make(chan error, 1)
 	startActor(lc.actors[0], lc.ctx, errCh)
 
-	lc.cancel() // 触发 ctx 取消
+	lc.Exit() // 触发 ctx 取消
 	select {
 	case <-stopped:
 	case <-time.After(time.Second):
@@ -155,9 +230,11 @@ func TestCancel_InvokedOnStopActor(t *testing.T) {
 }
 
 func TestPanicErr(t *testing.T) {
-	assert.Contains(t, panicErr("oops").Error(), "oops")
+	errText := panicErr("oops").Error()
+	assert.Contains(t, errText, "oops")
+	assert.Contains(t, errText, "goroutine")
 	err := errors.New("e1")
-	assert.Same(t, err, panicErr(err))
+	assert.ErrorIs(t, panicErr(err), err)
 	assert.NotNil(t, panicErr(struct{}{}))
 }
 
@@ -336,6 +413,162 @@ func TestRunHTTPServer_UnexpectedClose(t *testing.T) {
 		assert.ErrorContains(t, err, "closed unexpectedly")
 	case <-time.After(3 * time.Second):
 		t.Fatal("RunHTTPServer did not return on unexpected close")
+	}
+}
+
+func TestAddHTTPServer_StartFailureTriggersExit(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	requireNoErr(t, err)
+	defer occupied.Close()
+
+	lc := New()
+	lc.SetTimeout(2 * time.Second)
+	lc.AddHTTPServer("http", &http.Server{Addr: occupied.Addr().String()})
+
+	err = lc.Run(context.Background())
+	assert.Error(t, err)
+}
+
+func TestRunHTTPServer_GoroutineStartFailureTriggersExit(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	requireNoErr(t, err)
+	defer occupied.Close()
+
+	lc := New()
+	lc.SetTimeout(2 * time.Second)
+	srv := &http.Server{Addr: occupied.Addr().String()}
+	go func() {
+		_ = RunHTTPServer(srv, WithLifeCycle(lc))
+	}()
+
+	err = lc.Run(context.Background())
+	assert.Error(t, err)
+}
+
+func TestRunHTTPServer_ShutdownTimeoutClosesConnections(t *testing.T) {
+	lc := New()
+	lc.SetHTTPTimeout(50 * time.Millisecond)
+	lc.SetTimeout(time.Second)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	var startOnce sync.Once
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startOnce.Do(func() { close(started) })
+		<-release
+		w.WriteHeader(http.StatusOK)
+		close(finished)
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	requireNoErr(t, err)
+	srv := &http.Server{Handler: handler}
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- RunHTTPServer(srv, WithLifeCycle(lc), WithListener(ln))
+	}()
+
+	requestDone := make(chan error, 1)
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String())
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		requestDone <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not enter handler")
+	}
+	lc.Exit()
+
+	select {
+	case err := <-runDone:
+		assert.ErrorIs(t, err, ErrShutdownTimeout)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(2 * time.Second):
+		t.Fatal("RunHTTPServer did not return on shutdown timeout")
+	}
+	select {
+	case <-finished:
+		t.Fatal("handler that ignores cancellation should still be running after timeout")
+	default:
+	}
+	select {
+	case err := <-requestDone:
+		assert.Error(t, err, "in-flight connection should be closed on timeout")
+	case <-time.After(2 * time.Second):
+		t.Fatal("client connection was not closed after shutdown timeout")
+	}
+
+	close(release)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not finish after release")
+	}
+}
+
+func TestRun_HTTPServerTimeoutSkipsClosers(t *testing.T) {
+	lc := New()
+	lc.SetHTTPTimeout(50 * time.Millisecond)
+	lc.SetTimeout(2 * time.Second)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-release
+		close(finished)
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	requireNoErr(t, err)
+	lc.AddHTTPServer("http", &http.Server{Handler: handler}, WithListener(ln))
+
+	var closerCalls atomic.Int32
+	lc.AddCloseFunc(OrderStorage, func() error {
+		closerCalls.Add(1)
+		return nil
+	})
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- lc.Run(context.Background())
+	}()
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String())
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		_ = err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not enter handler")
+	}
+	lc.Exit()
+
+	select {
+	case err := <-runDone:
+		assert.ErrorIs(t, err, ErrShutdownTimeout)
+		assert.Zero(t, closerCalls.Load(), "resource closers must not run while a timed-out handler may still run")
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return on HTTP shutdown timeout")
+	}
+
+	close(release)
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not finish after release")
 	}
 }
 

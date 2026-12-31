@@ -10,6 +10,8 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
@@ -40,6 +42,9 @@ const (
 	defaultHTTPTimeout = 10 * time.Second
 )
 
+// ErrShutdownTimeout 表示退出编排或 HTTP 优雅关闭超过配置的宽限时间。
+var ErrShutdownTimeout = errors.New("lifecycle: shutdown timeout")
+
 var (
 	defaultLCMu sync.Mutex
 	defaultLC   *LifeCycle
@@ -67,17 +72,22 @@ func SetInstance(lc *LifeCycle) {
 
 // LifeCycle 应用生命周期。
 type LifeCycle struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	childCtx    context.Context    // 对外暴露的派生 context，外部无法取消
-	childCancel context.CancelFunc // 保留引用，随父 ctx 取消自动级联释放
-	chExit      chan struct{}
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+
+	exitOnce sync.Once
 
 	mu      sync.Mutex
 	started bool
 	// shuttingDown 表示退出编排已开始：此后再登记的 HTTP waiter 不再等待，
 	// 避免与 httpWG.Wait 产生 Add/Wait 竞态（此时 Done() 已关闭，server 会自行 Shutdown）。
 	shuttingDown bool
+	// exitErr 是触发退出的异常原因；正常 Exit / 信号 / 外部 ctx 取消时为空。
+	exitErr error
+	// shutdownErr 是进入退出编排后产生的异常（如 HTTP 收尾超时、cancel panic）。
+	shutdownErr error
+	// monitorDone 在所有 actor 结果被错误监听方处理完后关闭。
+	monitorDone chan struct{}
 	// httpWG 跟踪正在运行的 RunHTTPServer（goroutine 用法）：退出编排会等它们
 	// Shutdown 完成后再继续收尾，效果等价于 actor 的 waitActors。
 	httpWG sync.WaitGroup
@@ -92,14 +102,10 @@ type LifeCycle struct {
 
 // New 创建一个生命周期实例。
 func New() *LifeCycle {
-	ctx, cancel := context.WithCancel(context.Background())
-	childCtx, childCancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancelCause(context.Background())
 	return &LifeCycle{
 		ctx:         ctx,
 		cancel:      cancel,
-		childCtx:    childCtx,
-		childCancel: childCancel,
-		chExit:      make(chan struct{}),
 		exitTimeout: defaultExitTimeout,
 		httpTimeout: defaultHTTPTimeout,
 		listenSigs:  []os.Signal{syscall.SIGTERM, os.Interrupt},
@@ -146,10 +152,10 @@ func (l *LifeCycle) HTTPTimeout() time.Duration {
 }
 
 // Context 返回广播退出信号的 context，后台任务 / 消费者应监听其 Done()。
-// 返回的是内部 context 的派生副本：外部调用方无法取消它，只能监听退出信号。
+// 外部调用方无法取消它，只能监听退出信号；异常退出原因可通过 context.Cause 获取。
 // 任何退出触发源（信号、Exit()、actor 出错）都会取消它。
 func (l *LifeCycle) Context() context.Context {
-	return l.childCtx
+	return l.ctx
 }
 
 // Done 返回退出通知 channel，触发退出后关闭。
@@ -157,7 +163,7 @@ func (l *LifeCycle) Context() context.Context {
 // actor 出错）都会关闭它，只监听 Done() 的消费者与监听 Context().Done() 的
 // 消费者在同一时刻被唤醒。
 func (l *LifeCycle) Done() <-chan struct{} {
-	return l.chExit
+	return l.ctx.Done()
 }
 
 // AddCloser 注册按 stage 阶段排序执行的关闭动作，stage 越大越晚执行。
@@ -181,7 +187,7 @@ func (l *LifeCycle) AddCloseFunc(stage int, f func() error) {
 // run 返回非 nil error 或 panic 时会触发整体退出（出错即关）；
 // run 内部应监听 l.Context().Done() 以在退出时正常返回。
 // cancel 可选，退出编排时并发调用。
-// 生命周期启动（Wait）之后注册会被忽略并记录警告。
+// 生命周期启动（Run/Wait）之后注册会被忽略并记录警告。
 func (l *LifeCycle) AddActor(name string, run func(ctx context.Context) error, cancel func()) {
 	if run == nil {
 		return
@@ -198,26 +204,108 @@ func (l *LifeCycle) AddActor(name string, run func(ctx context.Context) error, c
 // Exit 主动触发退出。重复调用安全。
 // 触发后立即关闭 Done() 并取消 Context()，后台任务 / 消费者可据此协作停止。
 func (l *LifeCycle) Exit() {
-	l.broadcastExit()
-}
-
-// broadcastExit 广播退出：关闭 Done() 并取消 Context()，两者是同一份广播的两个视图。
-// Exit() 与退出编排（信号 / actor 出错触发的 shutdown）都走这里，保证任何
-// 触发源下只监听 Done() 的消费者也能被唤醒。重复调用安全。
-func (l *LifeCycle) broadcastExit() {
-	closeCh(l.chExit)
-	l.cancel()
+	l.triggerExit(nil)
 }
 
 // Wait 阻塞直至退出（收到信号、Exit() 或 actor 出错），随后执行收尾并退出进程。
 //
-// 正常情况下以 os.Exit(0) 结束；若超时未完成收尾则以 os.Exit(1) 强制退出。
+// 主动 Exit、系统信号等正常退出以 os.Exit(0) 结束；actor error/panic、HTTP
+// 启动失败或收尾超时以 os.Exit(1) 结束。Wait 直接退出进程，调用方的 defer 不会执行；
+// 需要保留调用方 defer 或自行决定退出方式时使用 Run。
 // 重复调用无效（仅首次生效）。
 func (l *LifeCycle) Wait() {
-	if !l.startActors() {
+	started, err := l.run(context.Background())
+	if !started {
 		return
 	}
-	l.waitTrigger()
+	if err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+// Run 阻塞直至退出并执行完整收尾，返回异常原因；正常退出返回 nil。
+//
+// 系统信号、Exit() 或传入 ctx 被取消都会触发正常退出。actor 返回 error/panic、
+// HTTP 服务启动或运行失败、收尾超时返回非 nil error。
+// Run 不调用 os.Exit，调用方的 defer 与后续清理逻辑可以正常执行。
+// 与 Wait 一样，重复调用仅首次生效，后续调用直接返回 nil。
+func (l *LifeCycle) Run(ctx context.Context) error {
+	_, err := l.run(ctx)
+	return err
+}
+
+// run 注册信号、启动 actor 并等待触发源。
+// 返回的 started 表示本次调用是否真正启动了生命周期。
+func (l *LifeCycle) run(triggerCtx context.Context) (started bool, err error) {
+	if triggerCtx == nil {
+		triggerCtx = context.Background()
+	}
+
+	// 信号监听必须先于 actor 启动，避免 actor 启动窗口内收到的信号走默认处理。
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, l.signals()...)
+	defer signal.Stop(sigChan)
+
+	if !l.startActors() {
+		return false, nil
+	}
+
+	select {
+	case sig := <-sigChan:
+		glog.Infof(l.ctx, "catch signal: %v, begin graceful shutdown", sig)
+		l.triggerExit(nil)
+	case <-triggerCtx.Done():
+		l.triggerExit(nil)
+	case <-l.ctx.Done():
+	}
+
+	return true, l.waitShutdown()
+}
+
+// triggerExit 只执行一次退出广播；cause 为 nil 表示正常退出。
+func (l *LifeCycle) triggerExit(cause error) bool {
+	triggered := false
+	l.exitOnce.Do(func() {
+		triggered = true
+		if cause != nil {
+			l.mu.Lock()
+			l.exitErr = cause
+			l.mu.Unlock()
+		}
+		l.cancel(cause)
+	})
+	return triggered
+}
+
+// fail 报告一个异常：尚未退出时作为退出原因触发退出，否则记录为收尾异常。
+func (l *LifeCycle) fail(err error) {
+	if err == nil {
+		return
+	}
+	if !l.triggerExit(err) {
+		l.recordShutdownError(err)
+	}
+}
+
+func (l *LifeCycle) recordShutdownError(err error) {
+	if err == nil {
+		return
+	}
+	l.mu.Lock()
+	if l.shutdownErr == nil {
+		l.shutdownErr = err
+	}
+	l.mu.Unlock()
+}
+
+func (l *LifeCycle) resultError() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.exitErr != nil {
+		return l.exitErr
+	}
+	return l.shutdownErr
 }
 
 // startActors 启动所有 actor 的 run，并监听错误。
@@ -232,83 +320,105 @@ func (l *LifeCycle) startActors() bool {
 	}
 	actors := make([]*actor, len(l.actors))
 	copy(actors, l.actors)
+	monitorDone := make(chan struct{})
+	l.monitorDone = monitorDone
 	l.started = true
 	l.mu.Unlock()
+
+	if len(actors) == 0 {
+		close(monitorDone)
+		return true
+	}
 
 	errCh := make(chan error, len(actors))
 	for _, a := range actors {
 		startActor(a, l.ctx, errCh)
 	}
-
-	// 监听 actor 错误：任意非 nil 立即触发退出
-	go func() {
-		for i := 0; i < len(actors); i++ {
-			if err := <-errCh; err != nil {
-				glog.Errorf(l.ctx, "actor exit abnormal: %v", err)
-				l.Exit()
-				return
-			}
-		}
-	}()
+	go l.monitorActors(len(actors), errCh, monitorDone)
 
 	return true
 }
 
-// waitTrigger 阻塞等待触发源，随后执行退出编排。
-func (l *LifeCycle) waitTrigger() {
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, l.signals()...)
-	defer signal.Stop(sigChan)
-
-	select {
-	case sig := <-sigChan:
-		glog.Infof(l.ctx, "catch signal: %v, begin graceful shutdown", sig)
-	case <-l.chExit:
-		glog.Warnf(l.ctx, "trigger exit, begin graceful shutdown")
+// monitorActors 收集 actor 结果并传播异常。
+// 退出触发后的 context.Canceled 属于正常协作停止，不覆盖正常退出原因。
+func (l *LifeCycle) monitorActors(total int, errCh <-chan error, done chan<- struct{}) {
+	defer close(done)
+	for i := 0; i < total; i++ {
+		err := <-errCh
+		if err == nil {
+			continue
+		}
+		if l.ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			continue
+		}
+		glog.Errorf(l.ctx, "lifecycle: actor exit abnormal: %v", err)
+		l.fail(err)
 	}
-
-	l.exit()
 }
 
-// exit 执行退出编排并退出进程。
-func (l *LifeCycle) exit() {
-	// watchdog 最先启动，覆盖整个编排过程
-	l.startWatchdog()
+// waitShutdown 启动退出编排并等待其完成；超时返回 ErrShutdownTimeout。
+func (l *LifeCycle) waitShutdown() error {
+	done := make(chan error, 1)
+	go func() {
+		done <- l.shutdown()
+	}()
 
-	l.shutdown()
-	os.Exit(0)
+	timeout := l.Timeout()
+	if timeout <= 0 {
+		return <-done
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		timeoutErr := fmt.Errorf("%w after %v", ErrShutdownTimeout, timeout)
+		glog.Errorf(context.Background(), "lifecycle: graceful shutdown timeout after %v", timeout)
+		l.recordShutdownError(timeoutErr)
+		return l.resultError()
+	}
 }
 
 // shutdown 执行退出编排主体：广播退出 → 停并等待 actor → 按 stage 收尾 → flush 日志。
-// 不含 watchdog 与进程退出，便于测试复用。
-func (l *LifeCycle) shutdown() {
+// 不含总超时与进程退出，便于测试复用。
+func (l *LifeCycle) shutdown() error {
 	// 标记退出编排已开始：之后再调用 RunHTTPServer 的实例不再登记等待
 	// （Done() 已关闭，它会立即自行 Shutdown）。
 	l.mu.Lock()
 	l.shuttingDown = true
+	monitorDone := l.monitorDone
 	l.mu.Unlock()
 
 	// 广播退出信号，后台任务 / 消费者协作停止。
-	// 必须同时关闭 Done() 并取消 Context()：无论触发源是信号、Exit() 还是
-	// actor 出错，只等 Done() 的消费者（如 RunHTTPServer）都要能醒过来。
-	l.broadcastExit()
+	l.triggerExit(nil)
 
 	// 并发调用所有 actor 的 cancel，并等待其 run 真正收尾完成
 	l.stopActors()
 	l.waitActors()
+	if monitorDone != nil {
+		<-monitorDone
+	}
 
 	// 等待 goroutine 用法的 RunHTTPServer 完成 Shutdown：它们不是 actor，
-	// waitActors 覆盖不到，不等的话 os.Exit(0) 会把在途请求掐断。
+	// waitActors 覆盖不到，不等的话退出进程会把在途请求掐断。
 	l.httpWG.Wait()
 
-	// 按 stage 顺序执行收尾
-	if done := l.closers.run(); done != nil {
-		<-done
+	// 收尾已超时说明可能仍有无法强制终止的 handler / actor 在运行，
+	// 此时不再释放 DB 等依赖资源，避免与运行中的业务逻辑产生 use-after-close。
+	err := l.resultError()
+	if err == nil || !errors.Is(err, ErrShutdownTimeout) {
+		// 按 stage 顺序执行收尾
+		if done := l.closers.run(); done != nil {
+			<-done
+		}
 	}
 
-	if err := glog.Close(); err != nil {
-		glog.Warnf(context.Background(), "lifecycle: close glog: %v", err)
+	if closeErr := glog.Close(); closeErr != nil {
+		glog.Warnf(context.Background(), "lifecycle: close glog: %v", closeErr)
 	}
+	return l.resultError()
 }
 
 // trackHTTPServer 登记一个正在运行的 RunHTTPServer（goroutine 用法），返回的
@@ -349,7 +459,7 @@ func (l *LifeCycle) stopActors() {
 		wg.Add(1)
 		go func(a *actor) {
 			defer wg.Done()
-			stopActor(a)
+			stopActor(l, a)
 		}(a)
 	}
 	wg.Wait()
@@ -369,32 +479,6 @@ func (l *LifeCycle) waitActors() {
 		if a.started.Load() {
 			<-a.done
 		}
-	}
-}
-
-// startWatchdog 启动退出超时 watchdog：如果退出编排超过 timeout 仍未能正常结束
-// （进程未通过正常路径 os.Exit(0) 退出），则强制 os.Exit(1) 兜底。
-// timeout <= 0 表示不设超时（无限等待），不启动 watchdog。
-// 一旦过程已通过 os.Exit(0) 结束，整个进程退出，该 goroutine 不再影响结果。
-func (l *LifeCycle) startWatchdog() {
-	timeout := l.Timeout()
-	if timeout <= 0 {
-		// 未配置超时：不兜底，完全依赖各收尾步骤自行返回
-		return
-	}
-
-	go func() {
-		time.Sleep(timeout)
-		glog.Errorf(l.ctx, "graceful shutdown timeout after %v, force exit", timeout)
-		os.Exit(1)
-	}()
-}
-
-func closeCh(ch chan struct{}) {
-	select {
-	case <-ch:
-	default:
-		close(ch)
 	}
 }
 
